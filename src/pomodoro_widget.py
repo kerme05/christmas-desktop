@@ -1,0 +1,1573 @@
+"""Cute winter custom Pomodoro widget with dynamic-island damped-spring morphing."""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Callable
+
+import win32con
+import win32gui
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QIntValidator,
+    QKeyEvent,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QRadialGradient,
+)
+from PyQt6.QtWidgets import QLineEdit, QWidget
+
+from src.config import AppConfig
+from src.gifts import PomodoroTimer
+from src.ui_motion import (
+    SPRING_GENTLE,
+    SPRING_MORPH,
+    SPRING_POP,
+    SPRING_PRESS,
+    SPRING_SLIDE,
+    SPRING_SQUASH,
+    OdometerDisplay,
+    SpringPhysics,
+    clamp,
+    draw_soft_shadow,
+    ease_out_cubic,
+    lerp,
+    lerp_color,
+)
+
+PRESET_MINUTES: tuple[int, ...] = (15, 25, 45, 60)
+
+
+class PomodoroWidget(QWidget):
+    """Fixed-canvas desktop Pomodoro pill that morphs fluidly into a cream custom card."""
+
+    CANVAS_W = 356
+    CANVAS_H = 380
+    ANCHOR_CX = 178.0
+    ANCHOR_BOTTOM = 352.0
+
+    COLLAPSED_W = 168.0
+    COLLAPSED_HOVER_W = 268.0
+    COLLAPSED_H = 66.0
+    COLLAPSED_RADIUS = 20.0
+
+    EXPANDED_W = 300.0
+    EXPANDED_H = 318.0
+    EXPANDED_RADIUS = 16.0
+
+    settings_changed = pyqtSignal()
+    position_changed = pyqtSignal(float, float)
+    state_changed = pyqtSignal()
+    visibility_changed = pyqtSignal(bool)
+
+    def __init__(
+        self,
+        timer: PomodoroTimer,
+        cfg: AppConfig,
+        on_toggle_focus: Callable[[], None] | None = None,
+        on_reset_focus: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        flags = (
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        super().__init__(parent, flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setMouseTracking(True)
+
+        # Fixed canvas size set ONCE so window edges never jump or flicker during morphs.
+        self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
+
+        self.timer = timer
+        self.cfg = cfg
+        self._on_toggle_focus = on_toggle_focus
+        self._on_reset_focus = on_reset_focus
+
+        self._expanded: bool = False
+        self._collapsing: bool = False
+        self._collapse_content_alpha: float = 0.0
+        self._hovered_pill: bool = False
+        self._hover_target: str | None = None
+        self._pressed_target: str | None = None
+
+        self._drag_candidate: bool = False
+        self._dragging: bool = False
+        self._drag_start_global: QPoint = QPoint()
+        self._drag_start_pos: QPoint = QPoint()
+
+        self._hidden_for_fullscreen: bool = False
+        self._user_hiding: bool = False
+        self._power_save: bool = False
+        self._bell_shake_phase: float = 0.0
+        self._sheen_phase: float = 0.0
+
+        # Instrumentation verifying zero resize()/move() occurs during animation ticks.
+        self._in_anim_tick: bool = False
+        self._anim_resize_count: int = 0
+        self._anim_move_count: int = 0
+        self._morph_settled_frames: int = 0
+
+        # Springs (all 150ms-350ms responsive damped dynamics)
+        self._morph_spring = SpringPhysics(0.0, 0.0, stiffness=SPRING_MORPH[0], damping=SPRING_MORPH[1])
+        self._hover_spring = SpringPhysics(0.0, 0.0, stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
+        self._progress_spring = SpringPhysics(
+            timer.progress(), timer.progress(), stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1]
+        )
+        self._bounce_spring = SpringPhysics(0.0, 0.0, stiffness=SPRING_SQUASH[0], damping=SPRING_SQUASH[1])
+        self._fullscreen_opacity = SpringPhysics(1.0, 1.0, stiffness=SPRING_GENTLE[0], damping=SPRING_GENTLE[1])
+        self._vis_opacity = SpringPhysics(1.0, 1.0, stiffness=SPRING_POP[0], damping=SPRING_POP[1])
+
+        init_min = max(1, min(180, int(round(timer.duration_seconds / 60.0))))
+        preset_idx = PRESET_MINUTES.index(init_min) if init_min in PRESET_MINUTES else 1
+        self._preset_slider_spring = SpringPhysics(
+            float(preset_idx), float(preset_idx), stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1]
+        )
+        self._preset_active_alpha = SpringPhysics(
+            1.0 if init_min in PRESET_MINUTES else 0.0,
+            1.0 if init_min in PRESET_MINUTES else 0.0,
+            stiffness=SPRING_SLIDE[0],
+            damping=SPRING_SLIDE[1],
+        )
+        self._break_toggle_spring = SpringPhysics(
+            1.0 if timer.auto_break else 0.0,
+            1.0 if timer.auto_break else 0.0,
+            stiffness=SPRING_SLIDE[0],
+            damping=SPRING_SLIDE[1],
+        )
+
+        self._btn_scales: dict[str, SpringPhysics] = {
+            key: SpringPhysics(1.0, 1.0, stiffness=SPRING_PRESS[0], damping=SPRING_PRESS[1])
+            for key in (
+                "mini_toggle",
+                "mini_reset",
+                "mini_expand",
+                "mini_hide",
+                "collapse",
+                "hide_widget",
+                "minus",
+                "plus",
+                "cta_primary",
+                "cta_stop",
+            )
+        }
+
+        self._timer_odo = OdometerDisplay(timer.formatted_time())
+        self._minutes_odo = OdometerDisplay(str(init_min))
+        self._custom_minutes: int = init_min
+
+        self._label_edit: QLineEdit | None = None
+        self._minutes_edit: QLineEdit | None = None
+
+        self._label_edit = self._build_transparent_input(max_len=24)
+        self._label_edit.setPlaceholderText("专注小标签（如：写代码，可留空）")
+        self._label_edit.setText(timer.label)
+        self._label_edit.textEdited.connect(self._on_label_edited)
+        self._label_edit.editingFinished.connect(self._on_label_finished)
+        self._label_edit.hide()
+
+        self._minutes_edit = self._build_transparent_input(max_len=3)
+        self._minutes_edit.setValidator(QIntValidator(1, 180, self._minutes_edit))
+        self._minutes_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        f_min_edit = QFont("Microsoft YaHei UI", 16)
+        f_min_edit.setBold(True)
+        self._minutes_edit.setFont(f_min_edit)
+        self._minutes_edit.editingFinished.connect(self._commit_minutes_edit)
+        self._minutes_edit.returnPressed.connect(self._commit_minutes_edit)
+        self._minutes_edit.installEventFilter(self)
+        self._minutes_edit.hide()
+
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._tick_timer.setInterval(16)
+        self._tick_timer.timeout.connect(self._on_tick)
+        self._last_tick = time.perf_counter()
+
+    def _build_transparent_input(self, max_len: int) -> QLineEdit:
+        ed = QLineEdit(self)
+        ed.setFrame(False)
+        ed.setMaxLength(max_len)
+        ed.setAutoFillBackground(False)
+        pal = ed.palette()
+        pal.setColor(QPalette.ColorRole.Base, QColor(0, 0, 0, 0))
+        pal.setColor(QPalette.ColorRole.Window, QColor(0, 0, 0, 0))
+        pal.setColor(QPalette.ColorRole.Text, QColor(58, 44, 34))
+        pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(156, 141, 128))
+        ed.setPalette(pal)
+        ed.setStyleSheet(
+            "QLineEdit { background: transparent; border: none; padding: 0px; "
+            "color: #3A2C22; selection-background-color: #F4A8B0; selection-color: #2A1E17; }"
+        )
+        return ed
+
+    def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
+        if watched is self._minutes_edit and event.type() == event.Type.KeyPress:
+            if isinstance(event, QKeyEvent) and event.key() == Qt.Key.Key_Escape:
+                self._minutes_edit.hide()
+                self.update()
+                return True
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        if self._in_anim_tick:
+            self._anim_resize_count += 1
+        super().resizeEvent(event)
+
+    def moveEvent(self, event) -> None:  # type: ignore[override]
+        if self._in_anim_tick:
+            self._anim_move_count += 1
+        super().moveEvent(event)
+
+    def _ensure_ticking(self) -> None:
+        if not self._tick_timer.isActive():
+            self._last_tick = time.perf_counter()
+            self._tick_timer.start()
+
+    def assert_topmost(self) -> None:
+        try:
+            win32gui.SetWindowPos(
+                int(self.winId()),
+                win32con.HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self.assert_topmost()
+        self._ensure_ticking()
+
+    def _screen_available_rect(self) -> QRect:
+        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return QRect(0, 0, 1920, 1032)
+        return screen.availableGeometry()
+
+    def anchor_point(self) -> tuple[float, float]:
+        """Return screen-space bottom-center anchor `(x, y)` of the card."""
+        return (float(self.x()) + self.ANCHOR_CX, float(self.y()) + self.ANCHOR_BOTTOM)
+
+    def place_at_anchor(self, anchor_x: float, anchor_y: float) -> None:
+        """Clamp and move fixed canvas so its card bottom-center sits at `(anchor_x, anchor_y)`."""
+        avail = self._screen_available_rect()
+        top_left_x = int(round(anchor_x - self.ANCHOR_CX))
+        top_left_y = int(round(anchor_y - self.ANCHOR_BOTTOM))
+
+        min_x = avail.left() + 8 - int(self.ANCHOR_CX - self.EXPANDED_W * 0.5)
+        max_x = avail.right() - 8 - int(self.ANCHOR_CX + self.EXPANDED_W * 0.5)
+        min_y = avail.top() + 12 - int(self.ANCHOR_BOTTOM - self.EXPANDED_H)
+        max_y = avail.bottom() - 8 - int(self.ANCHOR_BOTTOM)
+
+        clamped_x = max(min_x, min(max_x, top_left_x))
+        clamped_y = max(min_y, min(max_y, top_left_y))
+        self.move(clamped_x, clamped_y)
+
+    def place_default(self, tree_rect: tuple[float, float, float, float]) -> None:
+        """Position widget diagonally upper-left of the Christmas tree (or restore saved anchor)."""
+        avail = self._screen_available_rect()
+        if self.cfg.pomodoro_x is not None and self.cfg.pomodoro_y is not None:
+            self.place_at_anchor(self.cfg.pomodoro_x, self.cfg.pomodoro_y)
+            return
+
+        t_left, t_top, _, _ = tree_rect
+        default_ax = max(avail.left() + 170.0, t_left - 44.0)
+        default_ay = max(avail.top() + 336.0, t_top + 18.0)
+        if default_ax > avail.right() - 165.0:
+            default_ax = float(avail.right() - 165)
+        self.place_at_anchor(default_ax, default_ay)
+
+    def set_power_save(self, eco: bool) -> None:
+        self._power_save = bool(eco)
+        self._tick_timer.setInterval(33 if self._power_save else 16)
+
+    def show_widget(
+        self,
+        animate: bool = True,
+        expand_card: bool = False,
+        update_config: bool = True,
+    ) -> None:
+        """Show the Pomodoro widget smoothly and optionally persist visibility."""
+        self._user_hiding = False
+        if update_config:
+            self.cfg.show_pomodoro_widget = True
+            self.visibility_changed.emit(True)
+            self.settings_changed.emit()
+
+        if not self._hidden_for_fullscreen:
+            if animate and not self.isVisible():
+                self._vis_opacity.snap(0.0)
+                self._vis_opacity.set_target(1.0)
+                self.setWindowOpacity(0.0)
+                self.show()
+                self.assert_topmost()
+            elif animate:
+                self._vis_opacity.set_target(1.0)
+                self.show()
+                self.assert_topmost()
+            else:
+                self._vis_opacity.snap(1.0)
+                self.setWindowOpacity(clamp(self._fullscreen_opacity.value, 0.0, 1.0))
+                self.show()
+                self.assert_topmost()
+        self._ensure_ticking()
+        if expand_card:
+            self.expand(animate=animate)
+
+    def hide_widget(self, animate: bool = True, update_config: bool = True) -> None:
+        """Close/hide the Pomodoro widget cleanly with spring fade and config persistence."""
+        self._minutes_edit.hide()
+        self._label_edit.hide()
+        if self.hasFocus():
+            self.clearFocus()
+        self._hovered_pill = False
+        self._hover_target = None
+        self._hover_spring.set_target(0.0)
+        self.unsetCursor()
+
+        if update_config:
+            self.cfg.show_pomodoro_widget = False
+            self.visibility_changed.emit(False)
+            self.settings_changed.emit()
+
+        if animate and self.isVisible():
+            self._user_hiding = True
+            self._vis_opacity.set_target(0.0)
+            self._ensure_ticking()
+            self.update()
+        else:
+            self._user_hiding = False
+            self._expanded = False
+            self._collapsing = False
+            self._morph_spring.snap(0.0)
+            self._vis_opacity.snap(0.0)
+            self.hide()
+        self.state_changed.emit()
+
+    def expand(self, animate: bool = True) -> None:
+        self._user_hiding = False
+        self._expanded = True
+        self._collapsing = False
+        self._collapse_content_alpha = 1.0
+        self._sync_minutes_display(animate=False)
+        if not animate:
+            self._morph_spring.snap(1.0)
+            self._vis_opacity.snap(1.0)
+        else:
+            self._morph_spring.set_target(1.0)
+            self._vis_opacity.set_target(1.0)
+        if not self.isVisible() and not self._hidden_for_fullscreen:
+            self.setWindowOpacity(clamp(self._fullscreen_opacity.value * self._vis_opacity.value, 0.0, 1.0))
+            self.show()
+            self.assert_topmost()
+        self._ensure_ticking()
+        self.update()
+        self.state_changed.emit()
+
+    def collapse(self, animate: bool = True) -> None:
+        self._minutes_edit.hide()
+        self._label_edit.hide()
+        if self.hasFocus():
+            self.clearFocus()
+        self._expanded = False
+        if not animate:
+            self._collapsing = False
+            self._collapse_content_alpha = 0.0
+            self._morph_spring.snap(0.0)
+        else:
+            if self._morph_spring.value > 0.25:
+                self._collapsing = True
+                self._collapse_content_alpha = 1.0
+            else:
+                self._collapsing = False
+                self._collapse_content_alpha = 0.0
+                self._morph_spring.set_target(0.0)
+        self._ensure_ticking()
+        self.update()
+        self.state_changed.emit()
+
+    def toggle_expanded(self) -> bool:
+        if self._expanded:
+            self.collapse(animate=True)
+        else:
+            self.expand(animate=True)
+        return self._expanded
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def _sync_minutes_display(self, animate: bool = True) -> None:
+        mins = self._custom_minutes
+        self._minutes_odo.set_text(str(mins), animate=animate)
+        if mins in PRESET_MINUTES:
+            idx = float(PRESET_MINUTES.index(mins))
+            self._preset_slider_spring.set_target(idx)
+            self._preset_active_alpha.set_target(1.0)
+        else:
+            self._preset_active_alpha.set_target(0.0)
+
+    def set_preset_minutes(self, mins: int, animate: bool = True) -> None:
+        self.set_custom_minutes(int(mins), animate=animate)
+
+    def set_custom_minutes(self, mins: int, animate: bool = True) -> None:
+        clamped = max(1, min(180, int(round(mins))))
+        self._custom_minutes = clamped
+        self.cfg.pomodoro_minutes = float(clamped)
+        self.timer.set_custom_minutes(float(clamped))
+        self._sync_minutes_display(animate=animate)
+        if self.timer.state == "idle":
+            self._timer_odo.set_text(self.timer.formatted_time(), animate=animate)
+        self._ensure_ticking()
+        self.update()
+        self.settings_changed.emit()
+
+    def set_auto_break(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self.cfg.pomodoro_auto_break = val
+        self.timer.set_auto_break(val)
+        self._break_toggle_spring.set_target(1.0 if val else 0.0)
+        self._ensure_ticking()
+        self.update()
+        self.settings_changed.emit()
+
+    def _on_label_edited(self, text: str) -> None:
+        cleaned = text.strip()[:24]
+        self.cfg.pomodoro_label = cleaned
+        self.timer.set_label(cleaned)
+        self.update()
+
+    def _on_label_finished(self) -> None:
+        self.cfg.pomodoro_label = self._label_edit.text().strip()[:24]
+        self.timer.set_label(self.cfg.pomodoro_label)
+        self.settings_changed.emit()
+
+    def _commit_minutes_edit(self) -> None:
+        txt = self._minutes_edit.text().strip()
+        self._minutes_edit.hide()
+        if txt.isdigit():
+            self.set_custom_minutes(int(txt), animate=True)
+        self.update()
+
+    def trigger_completion_celebration(self) -> None:
+        """Triggered when a focus countdown completes: gentle spring hop & bell swing."""
+        self._bounce_spring.snap(0.0)
+        self._bounce_spring.velocity = 9.5
+        self._bounce_spring.set_target(0.0)
+        self._bell_shake_phase = 1.0
+        self._timer_odo.set_text(self.timer.formatted_time(), animate=True)
+        self._ensure_ticking()
+        self.update()
+
+    def fade_out_for_fullscreen(self) -> None:
+        self._hidden_for_fullscreen = True
+        self._fullscreen_opacity.set_target(0.0)
+        self._ensure_ticking()
+
+    def fade_in_from_fullscreen(self) -> None:
+        self._hidden_for_fullscreen = False
+        if self.cfg.show_pomodoro_widget and not self._user_hiding:
+            self._vis_opacity.snap(1.0)
+            self.setWindowOpacity(max(0.0, self._fullscreen_opacity.value))
+            if not self.isVisible():
+                self.show()
+                self.assert_topmost()
+            self._fullscreen_opacity.set_target(1.0)
+            self._ensure_ticking()
+
+    def current_card_rect(self) -> QRectF:
+        m = self._morph_spring.value
+        hv = self._hover_spring.value * clamp(1.0 - m * 2.5, 0.0, 1.0)
+        collapsed_w = lerp(self.COLLAPSED_W, self.COLLAPSED_HOVER_W, hv)
+        w = lerp(collapsed_w, self.EXPANDED_W, m)
+        h = lerp(self.COLLAPSED_H, self.EXPANDED_H, m)
+        bounce_dy = -max(-4.0, self._bounce_spring.value * 9.0)
+        left = self.ANCHOR_CX - w * 0.5
+        top = self.ANCHOR_BOTTOM - h + bounce_dy
+        return QRectF(left, top, w, h)
+
+    def is_cursor_over_card(self, global_pt: QPoint) -> bool:
+        if not self.isVisible() or self._user_hiding:
+            return False
+        local_pt = QPointF(self.mapFromGlobal(global_pt))
+        return self.current_card_rect().adjusted(-6.0, -10.0, 6.0, 4.0).contains(local_pt)
+
+    # ---- Interactive layout hitboxes inside current_card_rect() ----
+
+    def _collapsed_button_rects(self, card: QRectF) -> dict[str, QRectF]:
+        cy = card.top() + (card.height() - 10.0) * 0.5
+        right = card.right() - 11.0
+        btn_d = 20.0
+        gap = 5.0
+        return {
+            "mini_hide": QRectF(right - btn_d, cy - btn_d * 0.5, btn_d, btn_d),
+            "mini_expand": QRectF(right - btn_d * 2.0 - gap, cy - btn_d * 0.5, btn_d, btn_d),
+            "mini_reset": QRectF(right - btn_d * 3.0 - gap * 2.0, cy - btn_d * 0.5, btn_d, btn_d),
+            "mini_toggle": QRectF(right - btn_d * 4.0 - gap * 3.0, cy - btn_d * 0.5, btn_d, btn_d),
+        }
+
+    def _expanded_layout(self, card: QRectF) -> dict[str, QRectF]:
+        left = card.left()
+        top = card.top()
+        inner_x = left + 18.0
+        inner_w = card.width() - 36.0
+        y_head = top + 16.0
+        y_preset = top + 58.0
+        y_stepper = top + 104.0
+        y_label = top + 160.0
+        y_break = top + 204.0
+        y_cta = top + 252.0
+
+        rects: dict[str, QRectF] = {
+            "header": QRectF(left, top, card.width(), 50.0),
+            "collapse": QRectF(card.right() - 70.0, y_head + 3.0, 24.0, 24.0),
+            "hide_widget": QRectF(card.right() - 40.0, y_head + 3.0, 24.0, 24.0),
+            "preset_bar": QRectF(inner_x, y_preset, inner_w, 34.0),
+            "minus": QRectF(inner_x, y_stepper + 6.0, 34.0, 34.0),
+            "plus": QRectF(inner_x + inner_w - 34.0, y_stepper + 6.0, 34.0, 34.0),
+            "minutes_center": QRectF(inner_x + 42.0, y_stepper, inner_w - 84.0, 46.0),
+            "label_box": QRectF(inner_x, y_label, inner_w, 34.0),
+            "break_row": QRectF(inner_x, y_break, inner_w, 30.0),
+            "break_switch": QRectF(inner_x + inner_w - 38.0, y_break + 4.5, 38.0, 21.0),
+        }
+        seg_w = inner_w / 4.0
+        for i in range(4):
+            rects[f"preset_{i}"] = QRectF(inner_x + i * seg_w, y_preset, seg_w, 34.0)
+
+        if self.timer.state == "idle":
+            rects["cta_primary"] = QRectF(inner_x, y_cta, inner_w, 44.0)
+        else:
+            stop_w = 82.0
+            gap = 10.0
+            rects["cta_primary"] = QRectF(inner_x, y_cta, inner_w - stop_w - gap, 44.0)
+            rects["cta_stop"] = QRectF(inner_x + inner_w - stop_w, y_cta, stop_w, 44.0)
+        return rects
+
+    def _hit_test(self, local_pos: QPointF) -> str | None:
+        if self._user_hiding:
+            return None
+        card = self.current_card_rect()
+        if not card.adjusted(-2.0, -8.0, 2.0, 2.0).contains(local_pos):
+            return None
+
+        if self._morph_spring.value < 0.25 or self._collapsing:
+            if not self._expanded and self._hover_spring.value > 0.35 and not self._collapsing:
+                for name, r in self._collapsed_button_rects(card).items():
+                    if r.adjusted(-2.0, -2.0, 2.0, 2.0).contains(local_pos):
+                        return name
+            return "pill_body"
+
+        if self._morph_spring.value >= 0.72:
+            layout = self._expanded_layout(card)
+            ordered_keys = (
+                "hide_widget",
+                "collapse",
+                "preset_0",
+                "preset_1",
+                "preset_2",
+                "preset_3",
+                "minus",
+                "plus",
+                "minutes_center",
+                "label_box",
+                "break_switch",
+                "break_row",
+                "cta_primary",
+                "cta_stop",
+                "header",
+            )
+            for key in ordered_keys:
+                r = layout.get(key)
+                if r is not None and r.contains(local_pos):
+                    return key
+            return "card_body"
+        return "card_body"
+
+    def _sync_child_inputs(self, card: QRectF, exp_alpha: float) -> None:
+        show_label = (
+            self._expanded
+            and not self._collapsing
+            and not self._dragging
+            and self._morph_spring.value >= 0.88
+            and exp_alpha >= 0.85
+        )
+        layout = self._expanded_layout(card)
+        if show_label:
+            lr = layout["label_box"]
+            target_geom = QRect(int(round(lr.left() + 12)), int(round(lr.top() + 5)), int(round(lr.width() - 24)), 24)
+            if self._label_edit.geometry() != target_geom:
+                self._label_edit.setGeometry(target_geom)
+            if not self._label_edit.isVisible():
+                self._label_edit.show()
+        elif self._label_edit.isVisible():
+            self._label_edit.hide()
+
+        if self._minutes_edit.isVisible():
+            if not show_label:
+                self._minutes_edit.hide()
+            else:
+                mr = layout["minutes_center"]
+                m_geom = QRect(int(round(mr.center().x() - 42)), int(round(mr.top() + 7)), 60, 30)
+                if self._minutes_edit.geometry() != m_geom:
+                    self._minutes_edit.setGeometry(m_geom)
+
+    # ---- Mouse Input Events ----
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        self._hovered_pill = True
+        if not self._expanded:
+            self._hover_spring.set_target(1.0)
+        self._ensure_ticking()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        if not self._dragging:
+            self._hovered_pill = False
+            self._hover_target = None
+            self._hover_spring.set_target(0.0)
+            self.unsetCursor()
+            self._ensure_ticking()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        target = self._hit_test(event.position())
+        if target is None:
+            event.ignore()
+            return
+
+        self._pressed_target = target
+        if target in self._btn_scales:
+            self._btn_scales[target].set_target(0.95)
+
+        if target in ("pill_body", "header", "card_body"):
+            self._drag_candidate = True
+            self._dragging = False
+            self._drag_start_global = event.globalPosition().toPoint()
+            self._drag_start_pos = self.pos()
+        else:
+            self._drag_candidate = False
+
+        self._ensure_ticking()
+        self.update()
+        event.accept()
+
+    def _apply_hover_cursor(self, new_hover: str | None) -> None:
+        if new_hover in (
+            "mini_toggle",
+            "mini_reset",
+            "mini_expand",
+            "mini_hide",
+            "collapse",
+            "hide_widget",
+            "preset_0",
+            "preset_1",
+            "preset_2",
+            "preset_3",
+            "minus",
+            "plus",
+            "break_switch",
+            "break_row",
+            "cta_primary",
+            "cta_stop",
+        ):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        elif new_hover in ("label_box", "minutes_center"):
+            self.setCursor(Qt.CursorShape.IBeamCursor)
+        elif new_hover in ("pill_body", "header"):
+            self.setCursor(Qt.CursorShape.PointingHandCursor if new_hover == "pill_body" else Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+
+    def sync_hover_from_cursor(self, global_pt: QPoint) -> bool:
+        """Poll hover state from global cursor so unfocused layered windows respond immediately."""
+        if not self.isVisible() or self._dragging or self._user_hiding:
+            return False
+        local_pos = QPointF(self.mapFromGlobal(global_pt))
+        in_card = self.current_card_rect().adjusted(-4.0, -8.0, 4.0, 4.0).contains(local_pos)
+        if in_card or self._hovered_pill:
+            self._hovered_pill = in_card
+            if not self._expanded:
+                target = 1.0 if in_card else 0.0
+                if abs(self._hover_spring.target - target) > 1e-4:
+                    self._hover_spring.set_target(target)
+                    self._ensure_ticking()
+            new_hover = self._hit_test(local_pos) if in_card else None
+            if new_hover != self._hover_target:
+                self._hover_target = new_hover
+                self._apply_hover_cursor(new_hover)
+                self._ensure_ticking()
+                self.update()
+        return in_card
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._drag_candidate and (event.buttons() & Qt.MouseButton.LeftButton):
+            gpos = event.globalPosition().toPoint()
+            delta = gpos - self._drag_start_global
+            if not self._dragging and (abs(delta.x()) + abs(delta.y())) >= 4:
+                self._dragging = True
+                self._label_edit.hide()
+                self._minutes_edit.hide()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self._dragging:
+                new_tl = self._drag_start_pos + delta
+                self.place_at_anchor(new_tl.x() + self.ANCHOR_CX, new_tl.y() + self.ANCHOR_BOTTOM)
+                event.accept()
+                return
+
+        in_card = self.current_card_rect().adjusted(-2.0, -8.0, 2.0, 2.0).contains(event.position())
+        self._hovered_pill = in_card
+        self._hover_spring.set_target(1.0 if (in_card and not self._expanded) else 0.0)
+        new_hover = self._hit_test(event.position())
+        if new_hover != self._hover_target:
+            self._hover_target = new_hover
+            self._apply_hover_cursor(new_hover)
+            self._ensure_ticking()
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+
+        for sp in self._btn_scales.values():
+            sp.set_target(1.0)
+
+        was_dragging = self._dragging
+        pressed = self._pressed_target
+        self._drag_candidate = False
+        self._dragging = False
+        self._pressed_target = None
+
+        if was_dragging:
+            ax, ay = self.anchor_point()
+            self.cfg.pomodoro_x = round(ax, 2)
+            self.cfg.pomodoro_y = round(ay, 2)
+            self.position_changed.emit(ax, ay)
+            self.setCursor(Qt.CursorShape.PointingHandCursor if not self._expanded else Qt.CursorShape.ArrowCursor)
+            self._ensure_ticking()
+            event.accept()
+            return
+
+        release_target = self._hit_test(event.position())
+        if pressed is not None and release_target == pressed:
+            self._activate_target(release_target, shift_held=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        self._ensure_ticking()
+        self.update()
+        event.accept()
+
+    def _activate_target(self, target: str, shift_held: bool = False) -> None:
+        if target in ("pill_body", "mini_expand"):
+            self.expand(animate=True)
+            return
+        if target == "collapse":
+            self.collapse(animate=True)
+            return
+        if target in ("mini_hide", "hide_widget"):
+            self.hide_widget(animate=True, update_config=True)
+            return
+        if target in ("mini_toggle", "cta_primary"):
+            if self._on_toggle_focus is not None:
+                self._on_toggle_focus()
+            else:
+                self.timer.toggle_start_pause()
+            self._timer_odo.set_text(self.timer.formatted_time(), animate=True)
+            self.state_changed.emit()
+            return
+        if target in ("mini_reset", "cta_stop"):
+            if self._on_reset_focus is not None:
+                self._on_reset_focus()
+            else:
+                self.timer.reset()
+            self._timer_odo.set_text(self.timer.formatted_time(), animate=True)
+            self.state_changed.emit()
+            return
+        if target.startswith("preset_"):
+            idx = int(target.split("_")[1])
+            self.set_preset_minutes(PRESET_MINUTES[idx], animate=True)
+            return
+        if target == "minus":
+            step = 5 if shift_held else 1
+            self.set_custom_minutes(self._custom_minutes - step, animate=True)
+            return
+        if target == "plus":
+            step = 5 if shift_held else 1
+            self.set_custom_minutes(self._custom_minutes + step, animate=True)
+            return
+        if target == "minutes_center":
+            self._open_minutes_editor()
+            return
+        if target == "label_box":
+            self.activateWindow()
+            self._label_edit.show()
+            self._label_edit.setFocus()
+            return
+        if target in ("break_switch", "break_row"):
+            self.set_auto_break(not self.cfg.pomodoro_auto_break)
+            return
+
+    def _open_minutes_editor(self) -> None:
+        self.activateWindow()
+        self._sync_child_inputs(self.current_card_rect(), 1.0)
+        mr = self._expanded_layout(self.current_card_rect())["minutes_center"]
+        self._minutes_edit.setGeometry(QRect(int(round(mr.center().x() - 42)), int(round(mr.top() + 7)), 60, 30))
+        self._minutes_edit.setText(str(self._custom_minutes))
+        self._minutes_edit.show()
+        self._minutes_edit.setFocus()
+        self._minutes_edit.selectAll()
+
+    # ---- 60fps Frame Update ----
+
+    def _on_tick(self, dt_override: float | None = None) -> None:
+        now = time.perf_counter()
+        raw_dt = (now - self._last_tick) if dt_override is None else float(dt_override)
+        dt = clamp(raw_dt, 0.001, 0.05)
+        self._last_tick = now
+
+        self._in_anim_tick = True
+        try:
+            self._vis_opacity.step(dt)
+            if not self._hidden_for_fullscreen and not self._fullscreen_opacity.is_settled():
+                self._fullscreen_opacity.step(dt)
+            elif self._hidden_for_fullscreen and self.isVisible():
+                self._fullscreen_opacity.step(dt)
+
+            eff_win_op = clamp(self._fullscreen_opacity.value * self._vis_opacity.value, 0.0, 1.0)
+            if self.isVisible() and abs(self.windowOpacity() - eff_win_op) > 1e-3:
+                self.setWindowOpacity(eff_win_op)
+
+            if self._hidden_for_fullscreen and self.isVisible() and self._fullscreen_opacity.value <= 0.02:
+                self.hide()
+            elif self._user_hiding and self._vis_opacity.value <= 0.02:
+                self._user_hiding = False
+                self._expanded = False
+                self._collapsing = False
+                self._morph_spring.snap(0.0)
+                self._vis_opacity.snap(0.0)
+                self.hide()
+                self._tick_timer.stop()
+                return
+
+            if self._collapsing:
+                # Phase 1: fast 100ms fade-out of expanded content before collapsing outer shell
+                self._collapse_content_alpha = max(0.0, self._collapse_content_alpha - dt / 0.10)
+                if self._collapse_content_alpha <= 0.12:
+                    self._collapsing = False
+                    self._morph_spring.set_target(0.0)
+
+            self._morph_spring.step(dt)
+            self._hover_spring.step(dt)
+            self._bounce_spring.step(dt)
+            self._preset_slider_spring.step(dt)
+            self._preset_active_alpha.step(dt)
+            self._break_toggle_spring.step(dt)
+            for sp in self._btn_scales.values():
+                sp.step(dt)
+
+            self._progress_spring.set_target(self.timer.progress())
+            self._progress_spring.step(dt)
+
+            new_t = self.timer.formatted_time()
+            if new_t != self._timer_odo.text:
+                self._timer_odo.set_text(new_t, animate=True)
+            self._timer_odo.update(dt)
+            self._minutes_odo.update(dt)
+
+            if self.timer.state == "running":
+                self._sheen_phase = (self._sheen_phase + dt) % 8.5
+            else:
+                self._sheen_phase = 0.0
+
+            if self._bell_shake_phase > 0.0:
+                self._bell_shake_phase = max(0.0, self._bell_shake_phase - dt / 0.85)
+
+            if self._hover_spring.value > 0.05 and not self._dragging:
+                cur_local = QPointF(self.mapFromGlobal(QCursor.pos()))
+                if not self.current_card_rect().adjusted(-6.0, -10.0, 6.0, 4.0).contains(cur_local):
+                    self._hovered_pill = False
+                    self._hover_target = None
+                    self._hover_spring.set_target(0.0)
+                    self.unsetCursor()
+
+            still_moving = (
+                self._collapsing
+                or self._user_hiding
+                or self.timer.state == "running"
+                or self._bell_shake_phase > 0.0
+                or not self._morph_spring.is_settled()
+                or not self._hover_spring.is_settled()
+                or not self._bounce_spring.is_settled()
+                or not self._preset_slider_spring.is_settled()
+                or not self._preset_active_alpha.is_settled()
+                or not self._break_toggle_spring.is_settled()
+                or not self._progress_spring.is_settled()
+                or not self._fullscreen_opacity.is_settled()
+                or not self._vis_opacity.is_settled()
+                or self._timer_odo.is_animating()
+                or self._minutes_odo.is_animating()
+                or any(not sp.is_settled() for sp in self._btn_scales.values())
+            )
+            self.update()
+            if not still_moving and not self._hovered_pill and not self._expanded:
+                self._tick_timer.stop()
+        finally:
+            self._in_anim_tick = False
+
+    # ---- Painting ----
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        card = self.current_card_rect()
+        m = self._morph_spring.value
+        m_clamped = clamp(m, 0.0, 1.0)
+        radius = lerp(self.COLLAPSED_RADIUS, self.EXPANDED_RADIUS, m_clamped)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        vis_op = clamp(self._vis_opacity.value, 0.0, 1.0)
+        if vis_op < 0.995:
+            vscale = lerp(0.92, 1.0, vis_op)
+            vcenter = card.center()
+            painter.translate(vcenter)
+            painter.scale(vscale, vscale)
+            painter.translate(-vcenter)
+
+        # 1. Restrained multi-layer ambient shadow inside fixed canvas (zero hard dark edges)
+        draw_soft_shadow(
+            painter,
+            card,
+            radius,
+            opacity_mult=lerp(0.85, 1.0, m_clamped),
+            max_spread=lerp(11.0, 15.0, m_clamped),
+            y_offset=lerp(2.5, 4.0, m_clamped),
+        )
+
+        # 2. Fluid glass-to-cream shell background & border interpolation
+        top_fill = lerp_color(QColor(26, 34, 48, 214), QColor(255, 252, 247, 250), m_clamped)
+        bot_fill = lerp_color(QColor(18, 24, 36, 226), QColor(252, 246, 238, 250), m_clamped)
+        border_col = lerp_color(QColor(255, 246, 232, 76), QColor(232, 220, 205, 220), m_clamped)
+
+        shell_grad = QLinearGradient(card.topLeft(), card.bottomLeft())
+        shell_grad.setColorAt(0.0, top_fill)
+        shell_grad.setColorAt(1.0, bot_fill)
+        painter.setPen(QPen(border_col, 1.05))
+        painter.setBrush(shell_grad)
+        painter.drawRoundedRect(card, radius, radius)
+
+        # Subtle inner warm top specular edge
+        inner_shine_a = int(round(lerp(24, 70, m_clamped)))
+        painter.setPen(QPen(QColor(255, 255, 255, inner_shine_a), 0.9))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(card.adjusted(1.0, 1.0, -1.0, -1.0), max(2.0, radius - 1.0), max(2.0, radius - 1.0))
+
+        # 3. Cartoon fluffy winter snow cap hugging the morphing top rim
+        self._paint_snow_cap(painter, card)
+
+        # 4. Cross-faded internal contents (staggered on expand, fast-out on collapse)
+        collapsed_alpha = clamp(1.0 - m_clamped * 3.8, 0.0, 1.0)
+        if self._collapsing:
+            expanded_alpha = self._collapse_content_alpha
+        elif self._expanded or m > 0.35:
+            expanded_alpha = clamp((m_clamped - 0.38) / 0.35, 0.0, 1.0)
+        else:
+            expanded_alpha = 0.0
+
+        self._sync_child_inputs(card, expanded_alpha)
+
+        if collapsed_alpha > 0.02:
+            self._paint_collapsed_content(painter, card, collapsed_alpha)
+
+        if expanded_alpha > 0.02:
+            self._paint_expanded_content(painter, card, m_clamped)
+
+        painter.end()
+
+    def _paint_snow_cap(self, painter: QPainter, card: QRectF) -> None:
+        """Draw plump hand-painted storybook snow cap along card top edge."""
+        x0 = card.left() + 11.0
+        x1 = card.right() - 11.0
+        span = max(24.0, x1 - x0)
+        top_y = card.top()
+
+        def pt(u: float, dy: float) -> QPointF:
+            return QPointF(x0 + span * u, top_y + dy)
+
+        path = QPainterPath()
+        path.moveTo(pt(0.00, 1.8))
+        path.cubicTo(pt(0.08, -6.2), pt(0.22, -7.8), pt(0.34, -4.6))
+        path.cubicTo(pt(0.45, -8.5), pt(0.60, -8.8), pt(0.71, -4.8))
+        path.cubicTo(pt(0.82, -7.4), pt(0.93, -5.8), pt(1.00, 1.8))
+        path.cubicTo(pt(0.94, 4.4), pt(0.84, 2.2), pt(0.75, 4.0))
+        path.cubicTo(pt(0.64, 5.4), pt(0.54, 1.8), pt(0.43, 3.6))
+        path.cubicTo(pt(0.32, 5.2), pt(0.18, 2.0), pt(0.08, 4.2))
+        path.cubicTo(pt(0.03, 4.4), pt(0.01, 3.2), pt(0.00, 1.8))
+        path.closeSubpath()
+
+        painter.save()
+        # Faint cool underside cast shadow on top of pill
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(22, 38, 64, 42))
+        painter.drawPath(path.translated(0.0, 1.8))
+
+        grad = QLinearGradient(QPointF(x0, top_y - 9.0), QPointF(x0, top_y + 5.5))
+        grad.setColorAt(0.0, QColor(255, 255, 255, 252))
+        grad.setColorAt(0.68, QColor(242, 248, 255, 250))
+        grad.setColorAt(1.0, QColor(212, 229, 248, 246))
+        painter.setPen(QPen(QColor(200, 222, 244, 190), 0.9))
+        painter.setBrush(grad)
+        painter.drawPath(path)
+
+        # Soft snow top highlight arc
+        painter.setPen(QPen(QColor(255, 255, 255, 210), 1.0))
+        painter.drawLine(pt(0.14, -5.0), pt(0.27, -5.5))
+        painter.drawLine(pt(0.49, -6.2), pt(0.63, -6.0))
+        painter.restore()
+
+    def _paint_cute_icon(self, painter: QPainter, cx: float, cy: float, size: float, alpha: float) -> None:
+        """Draw cute warm-gold Christmas bell (focus) or steaming cocoa mug (break)."""
+        a = clamp(alpha, 0.0, 1.0)
+        if a <= 0.02:
+            return
+        painter.save()
+        painter.translate(cx, cy)
+        if self._bell_shake_phase > 0.0:
+            ang = 18.0 * self._bell_shake_phase * math.sin(self._bell_shake_phase * math.tau * 3.0)
+            painter.rotate(ang)
+        s = size / 22.0
+        painter.scale(s, s)
+
+        if self.timer.mode == "break":
+            # Cute steaming hot cocoa mug
+            painter.setPen(QPen(QColor(210, 128, 86, int(230 * a)), 1.2))
+            painter.setBrush(QColor(238, 122, 102, int(245 * a)))
+            painter.drawRoundedRect(QRectF(-7.0, -3.5, 12.5, 11.5), 3.2, 3.2)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawArc(QRectF(4.0, -1.5, 5.2, 7.0), -90 * 16, 180 * 16)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(115, 68, 44, int(235 * a)))
+            painter.drawEllipse(QPointF(-0.8, -3.2), 5.4, 2.0)
+            steam_pen = QPen(QColor(255, 245, 232, int(190 * a)), 1.2)
+            steam_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(steam_pen)
+            painter.drawLine(QPointF(-3.0, -6.2), QPointF(-2.2, -9.5))
+            painter.drawLine(QPointF(1.2, -6.6), QPointF(2.0, -9.8))
+        else:
+            # Cute warm golden bell with tiny coral-red bow accent
+            bell = QPainterPath()
+            bell.moveTo(QPointF(0.0, -7.8))
+            bell.cubicTo(QPointF(-5.5, -7.5), QPointF(-6.8, -1.0), QPointF(-8.2, 4.5))
+            bell.lineTo(QPointF(8.2, 4.5))
+            bell.cubicTo(QPointF(6.8, -1.0), QPointF(5.5, -7.5), QPointF(0.0, -7.8))
+            bell.closeSubpath()
+
+            grad = QLinearGradient(QPointF(-6.0, -7.0), QPointF(6.0, 5.0))
+            grad.setColorAt(0.0, QColor(255, 235, 148, int(250 * a)))
+            grad.setColorAt(0.6, QColor(246, 188, 72, int(250 * a)))
+            grad.setColorAt(1.0, QColor(214, 142, 36, int(248 * a)))
+            painter.setPen(QPen(QColor(186, 118, 28, int(185 * a)), 1.0))
+            painter.setBrush(grad)
+            painter.drawPath(bell)
+
+            # Bell clapper
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(218, 136, 36, int(240 * a)))
+            painter.drawEllipse(QPointF(0.0, 5.6), 2.3, 2.3)
+
+            # Tiny festive bow dot on top
+            painter.setBrush(QColor(238, 86, 98, int(245 * a)))
+            painter.drawEllipse(QPointF(-2.6, -7.8), 2.3, 1.6)
+            painter.drawEllipse(QPointF(2.6, -7.8), 2.3, 1.6)
+            painter.drawEllipse(QPointF(0.0, -7.8), 1.4, 1.4)
+
+        painter.restore()
+
+    def _paint_collapsed_content(self, painter: QPainter, card: QRectF, alpha: float) -> None:
+        hv = self._hover_spring.value
+        body_mid_y = card.top() + (card.height() - 10.0) * 0.5
+
+        # Left icon
+        self._paint_cute_icon(painter, card.left() + 23.0, body_mid_y + 1.0, 21.0, alpha)
+
+        # Countdown digits + subtitle positioned stably on the left-center so hover buttons never squeeze text
+        text_left = card.left() + 41.0
+        text_right = card.right() - 12.0 - hv * 102.0
+        text_w = max(72.0, text_right - text_left)
+
+        num_font = QFont("Microsoft YaHei UI", 14)
+        num_font.setBold(True)
+        num_rect = QRectF(text_left, card.top() + 9.0, text_w, 25.0)
+        self._timer_odo.paint(
+            painter,
+            num_rect,
+            num_font,
+            QColor(250, 252, 255, int(248 * alpha)),
+            align_center=True,
+            roll_distance=7.0,
+        )
+
+        # Subtitle line
+        if self.timer.label:
+            sub = self.timer.label
+        elif self.timer.mode == "break":
+            sub = "休息时光 ☕"
+        elif self.timer.state == "running":
+            sub = "专注进行中"
+        elif self.timer.state == "paused":
+            sub = "已暂停"
+        else:
+            sub = "点击展开 · 专注"
+
+        sub_font = QFont("Microsoft YaHei UI", 7)
+        sub_font.setWeight(QFont.Weight.Medium)
+        fm_sub = QFontMetrics(sub_font)
+        elided_sub = fm_sub.elidedText(sub, Qt.TextElideMode.ElideRight, int(text_w))
+        painter.save()
+        painter.setFont(sub_font)
+        painter.setPen(QColor(232, 214, 186, int(218 * alpha)))
+        painter.drawText(
+            QRectF(text_left, card.top() + 33.5, text_w, 16.0),
+            Qt.AlignmentFlag.AlignCenter,
+            elided_sub,
+        )
+        painter.restore()
+
+        # 4 Hover circular action buttons (Play/Pause, Reset, Expand, Close/Hide)
+        btn_alpha = alpha * clamp(hv, 0.0, 1.0)
+        if btn_alpha > 0.03:
+            btns = self._collapsed_button_rects(card)
+            slide_dx = (1.0 - hv) * 6.0
+            for key, r in btns.items():
+                br = r.translated(slide_dx, 0.0)
+                bscale = self._btn_scales[key].value
+                is_hov = self._hover_target == key
+                painter.save()
+                bc = br.center()
+                painter.translate(bc)
+                painter.scale(bscale, bscale)
+                painter.translate(-bc)
+
+                if key == "mini_hide" and is_hov:
+                    painter.setPen(QPen(QColor(255, 200, 206, int(145 * btn_alpha)), 0.9))
+                    painter.setBrush(QColor(240, 100, 114, int(175 * btn_alpha)))
+                else:
+                    bg_a = int((86 if is_hov else 52) * btn_alpha)
+                    painter.setPen(QPen(QColor(255, 244, 224, int(92 * btn_alpha)), 0.9))
+                    painter.setBrush(QColor(255, 255, 255, bg_a))
+                painter.drawEllipse(br)
+
+                ic_col = QColor(255, 252, 252, int(250 * btn_alpha)) if (key == "mini_hide" and is_hov) else QColor(255, 245, 228, int(245 * btn_alpha))
+                pen = QPen(ic_col, 1.45)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                if key == "mini_toggle":
+                    if self.timer.state == "running":
+                        painter.drawLine(QPointF(bc.x() - 2.0, bc.y() - 3.0), QPointF(bc.x() - 2.0, bc.y() + 3.0))
+                        painter.drawLine(QPointF(bc.x() + 2.0, bc.y() - 3.0), QPointF(bc.x() + 2.0, bc.y() + 3.0))
+                    else:
+                        tri = QPainterPath()
+                        tri.moveTo(QPointF(bc.x() - 2.2, bc.y() - 3.4))
+                        tri.lineTo(QPointF(bc.x() + 3.6, bc.y()))
+                        tri.lineTo(QPointF(bc.x() - 2.2, bc.y() + 3.4))
+                        tri.closeSubpath()
+                        painter.setBrush(ic_col)
+                        painter.drawPath(tri)
+                elif key == "mini_reset":
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawArc(QRectF(bc.x() - 3.6, bc.y() - 3.6, 7.2, 7.2), 40 * 16, 280 * 16)
+                    painter.drawLine(QPointF(bc.x() + 1.5, bc.y() - 4.0), QPointF(bc.x() + 3.4, bc.y() - 2.4))
+                elif key == "mini_expand":
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(ic_col)
+                    for dx_dot in (-3.4, 0.0, 3.4):
+                        painter.drawEllipse(QPointF(bc.x() + dx_dot, bc.y()), 1.25, 1.25)
+                elif key == "mini_hide":
+                    painter.drawLine(QPointF(bc.x() - 3.0, bc.y() - 3.0), QPointF(bc.x() + 3.0, bc.y() + 3.0))
+                    painter.drawLine(QPointF(bc.x() + 3.0, bc.y() - 3.0), QPointF(bc.x() - 3.0, bc.y() + 3.0))
+                painter.restore()
+
+        # Bottom warm-gold rounded progress track + periodic diagonal sheen + glowing snowflake tip
+        track_rect = QRectF(card.left() + 14.0, card.bottom() - 8.5, card.width() - 28.0, 3.5)
+        prog = clamp(self._progress_spring.value, 0.0, 1.0)
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, int(40 * alpha)))
+        painter.drawRoundedRect(track_rect, 1.75, 1.75)
+
+        if prog > 0.005:
+            fill_w = max(4.0, track_rect.width() * prog)
+            fill_rect = QRectF(track_rect.left(), track_rect.top(), fill_w, track_rect.height())
+            fgrad = QLinearGradient(fill_rect.topLeft(), fill_rect.topRight())
+            if self.timer.mode == "break":
+                fgrad.setColorAt(0.0, QColor(102, 212, 166, int(245 * alpha)))
+                fgrad.setColorAt(1.0, QColor(186, 246, 216, int(250 * alpha)))
+            else:
+                fgrad.setColorAt(0.0, QColor(246, 178, 86, int(245 * alpha)))
+                fgrad.setColorAt(1.0, QColor(255, 228, 152, int(252 * alpha)))
+            painter.setBrush(fgrad)
+            painter.drawRoundedRect(fill_rect, 1.75, 1.75)
+
+            # Diagonal soft light sweep every ~8.5s while running
+            if self.timer.state == "running" and self._sheen_phase < 1.25:
+                sp = self._sheen_phase / 1.25
+                clip = QPainterPath()
+                clip.addRoundedRect(fill_rect, 1.75, 1.75)
+                painter.save()
+                painter.setClipPath(clip)
+                sx = lerp(fill_rect.left() - 22.0, fill_rect.right() + 22.0, sp)
+                sgrad = QLinearGradient(QPointF(sx - 14.0, fill_rect.top()), QPointF(sx + 14.0, fill_rect.bottom()))
+                sgrad.setColorAt(0.0, QColor(255, 255, 255, 0))
+                sgrad.setColorAt(0.5, QColor(255, 255, 255, int(135 * alpha)))
+                sgrad.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.setBrush(sgrad)
+                painter.drawRect(fill_rect)
+                painter.restore()
+
+            # Glowing tiny 6-arm snowflake tracking the tip
+            tip_x = track_rect.left() + fill_w
+            tip_y = track_rect.center().y()
+            glow = QRadialGradient(QPointF(tip_x, tip_y), 7.5)
+            glow.setColorAt(0.0, QColor(255, 242, 185, int(175 * alpha)))
+            glow.setColorAt(1.0, QColor(255, 232, 160, 0))
+            painter.setBrush(glow)
+            painter.drawEllipse(QPointF(tip_x, tip_y), 7.5, 7.5)
+
+            sf_pen = QPen(QColor(255, 252, 240, int(245 * alpha)), 1.0)
+            sf_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(sf_pen)
+            painter.translate(tip_x, tip_y)
+            painter.rotate(prog * 180.0)
+            for k in range(3):
+                ang = math.radians(k * 60.0)
+                dx = math.sin(ang) * 3.1
+                dy = math.cos(ang) * 3.1
+                painter.drawLine(QPointF(-dx, -dy), QPointF(dx, dy))
+        painter.restore()
+
+    def _stagger_section(self, morph_v: float, start_at: float) -> tuple[float, float]:
+        """Return `(section_alpha, y_lift_px)` with staggered entrance or fast collapse fade."""
+        if self._collapsing:
+            a = self._collapse_content_alpha
+            return (a, (1.0 - a) * 4.0)
+        p = clamp((morph_v - start_at) / 0.24, 0.0, 1.0)
+        eased = ease_out_cubic(p)
+        return (eased, (1.0 - eased) * 6.0)
+
+    def _paint_expanded_content(self, painter: QPainter, card: QRectF, morph_v: float) -> None:
+        layout = self._expanded_layout(card)
+
+        # Row 0: Header (stagger 0.40)
+        a0, dy0 = self._stagger_section(morph_v, 0.40)
+        if a0 > 0.02:
+            painter.save()
+            painter.translate(0.0, dy0)
+            self._paint_cute_icon(painter, card.left() + 29.0, card.top() + 31.0, 21.0, a0)
+
+            tfont = QFont("Microsoft YaHei UI", 10)
+            tfont.setBold(True)
+            painter.setFont(tfont)
+            painter.setPen(QColor(47, 36, 29, int(248 * a0)))
+            painter.drawText(
+                QRectF(card.left() + 45.0, card.top() + 19.0, 110.0, 24.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                "冬日专注钟",
+            )
+
+            badge_text = "休息中" if self.timer.mode == "break" else ("专注中" if self.timer.state == "running" else self.timer.formatted_time())
+            bfont = QFont("Microsoft YaHei UI", 8)
+            bfont.setWeight(QFont.Weight.Medium)
+            painter.setFont(bfont)
+            badge_bg = QColor(232, 248, 238, int(230 * a0)) if self.timer.mode == "break" else QColor(255, 234, 237, int(240 * a0))
+            badge_fg = QColor(42, 138, 92, int(245 * a0)) if self.timer.mode == "break" else QColor(216, 66, 82, int(248 * a0))
+            badge_r = QRectF(card.left() + 132.0, card.top() + 21.5, 52.0, 20.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(badge_bg)
+            painter.drawRoundedRect(badge_r, 10.0, 10.0)
+            painter.setPen(badge_fg)
+            painter.drawText(badge_r, Qt.AlignmentFlag.AlignCenter, badge_text)
+
+            # Top-right: collapse-to-pill (▾) & close/hide widget (×)
+            col_r = layout["collapse"]
+            col_s = self._btn_scales["collapse"].value
+            col_c = col_r.center()
+            painter.save()
+            painter.translate(col_c)
+            painter.scale(col_s, col_s)
+            painter.translate(-col_c)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(236, 226, 214, int((235 if self._hover_target == "collapse" else 175) * a0)))
+            painter.drawEllipse(col_r)
+            cpen = QPen(QColor(112, 92, 78, int(240 * a0)), 1.55)
+            cpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            cpen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(cpen)
+            painter.drawLine(QPointF(col_c.x() - 3.8, col_c.y() - 1.5), QPointF(col_c.x(), col_c.y() + 2.3))
+            painter.drawLine(QPointF(col_c.x(), col_c.y() + 2.3), QPointF(col_c.x() + 3.8, col_c.y() - 1.5))
+            painter.restore()
+
+            hr = layout["hide_widget"]
+            hs = self._btn_scales["hide_widget"].value
+            hc = hr.center()
+            hov_hide = self._hover_target == "hide_widget"
+            painter.save()
+            painter.translate(hc)
+            painter.scale(hs, hs)
+            painter.translate(-hc)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(
+                QColor(255, 228, 231, int(248 * a0))
+                if hov_hide
+                else QColor(236, 226, 214, int(175 * a0))
+            )
+            painter.drawEllipse(hr)
+            xpen = QPen(
+                QColor(220, 48, 66, int(250 * a0)) if hov_hide else QColor(112, 92, 78, int(240 * a0)),
+                1.5,
+            )
+            xpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(xpen)
+            painter.drawLine(QPointF(hc.x() - 3.5, hc.y() - 3.5), QPointF(hc.x() + 3.5, hc.y() + 3.5))
+            painter.drawLine(QPointF(hc.x() + 3.5, hc.y() - 3.5), QPointF(hc.x() - 3.5, hc.y() + 3.5))
+            painter.restore()
+            painter.restore()
+
+        # Row 1: Preset Sliding Pill (stagger 0.47)
+        a1, dy1 = self._stagger_section(morph_v, 0.47)
+        if a1 > 0.02:
+            painter.save()
+            painter.translate(0.0, dy1)
+            bar = layout["preset_bar"]
+            painter.setPen(QPen(QColor(226, 214, 200, int(195 * a1)), 1.0))
+            painter.setBrush(QColor(243, 236, 228, int(245 * a1)))
+            painter.drawRoundedRect(bar, 11.0, 11.0)
+
+            seg_w = bar.width() / 4.0
+            slider_idx = self._preset_slider_spring.value
+            active_a = self._preset_active_alpha.value * a1
+            if active_a > 0.02:
+                pill_x = bar.left() + slider_idx * seg_w + 3.0
+                pill_r = QRectF(pill_x, bar.top() + 3.0, seg_w - 6.0, bar.height() - 6.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(240, 100, 114, int(36 * active_a)))
+                painter.drawRoundedRect(pill_r.adjusted(-1.0, 1.5, 1.0, 2.5), 9.0, 9.0)
+                painter.setBrush(QColor(240, 100, 114, int(248 * active_a)))
+                painter.drawRoundedRect(pill_r, 8.5, 8.5)
+
+            pfont = QFont("Microsoft YaHei UI", 8)
+            pfont.setWeight(QFont.Weight.Medium)
+            painter.setFont(pfont)
+            for idx, mins in enumerate(PRESET_MINUTES):
+                seg_r = layout[f"preset_{idx}"]
+                prox = clamp(1.0 - abs(slider_idx - float(idx)), 0.0, 1.0) * self._preset_active_alpha.value
+                col = lerp_color(QColor(110, 93, 82, int(240 * a1)), QColor(255, 255, 255, int(252 * a1)), prox)
+                painter.setPen(col)
+                painter.drawText(seg_r, Qt.AlignmentFlag.AlignCenter, f"{mins} 分")
+            painter.restore()
+
+        # Row 2: Custom Duration Stepper & Odometer (stagger 0.54)
+        a2, dy2 = self._stagger_section(morph_v, 0.54)
+        if a2 > 0.02:
+            painter.save()
+            painter.translate(0.0, dy2)
+            for key, sign in (("minus", "-"), ("plus", "+")):
+                sr = layout[key]
+                sc = sr.center()
+                scale = self._btn_scales[key].value
+                is_hov = self._hover_target == key
+                painter.save()
+                painter.translate(sc)
+                painter.scale(scale, scale)
+                painter.translate(-sc)
+                painter.setPen(QPen(QColor(226, 214, 200, int(190 * a2)), 1.0))
+                painter.setBrush(QColor(246, 240, 232, int((255 if is_hov else 235) * a2)) if not is_hov else QColor(255, 234, 237, int(245 * a2)))
+                painter.drawRoundedRect(sr, 10.0, 10.0)
+
+                sp_pen = QPen(QColor(220, 68, 84, int(245 * a2)) if is_hov else QColor(88, 71, 60, int(240 * a2)), 1.75)
+                sp_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(sp_pen)
+                painter.drawLine(QPointF(sc.x() - 4.5, sc.y()), QPointF(sc.x() + 4.5, sc.y()))
+                if sign == "+":
+                    painter.drawLine(QPointF(sc.x(), sc.y() - 4.5), QPointF(sc.x(), sc.y() + 4.5))
+                painter.restore()
+
+            mr = layout["minutes_center"]
+            if not self._minutes_edit.isVisible():
+                mfont = QFont("Microsoft YaHei UI", 18)
+                mfont.setBold(True)
+                ufont = QFont("Microsoft YaHei UI", 9)
+                ufont.setWeight(QFont.Weight.Medium)
+                num_w = OdometerDisplay.measure_width(self._minutes_odo.text, mfont)
+                unit_w = float(QFontMetrics(ufont).horizontalAdvance("分钟"))
+                total_w = num_w + 5.0 + unit_w
+                sx = mr.center().x() - total_w * 0.5
+
+                self._minutes_odo.paint(
+                    painter,
+                    QRectF(sx, mr.top(), num_w, mr.height()),
+                    mfont,
+                    QColor(46, 34, 27, int(250 * a2)),
+                    align_center=True,
+                    roll_distance=8.0,
+                )
+                painter.setFont(ufont)
+                painter.setPen(QColor(138, 121, 109, int(235 * a2)))
+                painter.drawText(
+                    QRectF(sx + num_w + 5.0, mr.top() + 5.0, unit_w + 4.0, mr.height() - 6.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    "分钟",
+                )
+            else:
+                painter.setPen(QPen(QColor(240, 100, 114, int(185 * a2)), 1.2))
+                painter.setBrush(QColor(255, 255, 255, int(225 * a2)))
+                painter.drawRoundedRect(mr.adjusted(20.0, 5.0, -20.0, -5.0), 9.0, 9.0)
+            painter.restore()
+
+        # Row 3: Focus Tag Input + Auto-Break Switch (stagger 0.61)
+        a3, dy3 = self._stagger_section(morph_v, 0.61)
+        if a3 > 0.02:
+            painter.save()
+            painter.translate(0.0, dy3)
+            lr = layout["label_box"]
+            focused = self._label_edit.hasFocus()
+            bcol = QColor(240, 100, 114, int(175 * a3)) if focused else QColor(230, 221, 209, int(215 * a3))
+            painter.setPen(QPen(bcol, 1.1 if focused else 1.0))
+            painter.setBrush(QColor(246, 241, 234, int(245 * a3)))
+            painter.drawRoundedRect(lr, 10.0, 10.0)
+
+            if not self._label_edit.isVisible():
+                lfont = QFont("Microsoft YaHei UI", 9)
+                txt = self.timer.label or "专注小标签（如：写代码，可留空）"
+                fg = QColor(58, 44, 34, int(245 * a3)) if self.timer.label else QColor(156, 141, 128, int(220 * a3))
+                painter.setFont(lfont)
+                painter.setPen(fg)
+                painter.drawText(lr.adjusted(12.0, 0.0, -12.0, 0.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, txt)
+
+            br = layout["break_row"]
+            bfont = QFont("Microsoft YaHei UI", 9)
+            painter.setFont(bfont)
+            painter.setPen(QColor(85, 70, 59, int(242 * a3)))
+            painter.drawText(
+                QRectF(br.left(), br.top(), br.width() - 48.0, br.height()),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                "完成后自动开启 5 分钟休息",
+            )
+
+            sw = layout["break_switch"]
+            bt = clamp(self._break_toggle_spring.value, 0.0, 1.0)
+            track_col = lerp_color(QColor(223, 213, 202, int(240 * a3)), QColor(240, 100, 114, int(248 * a3)), bt)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(track_col)
+            painter.drawRoundedRect(sw, sw.height() * 0.5, sw.height() * 0.5)
+
+            knob_d = 17.0
+            kx = lerp(sw.left() + 2.0, sw.right() - knob_d - 2.0, bt)
+            ky = sw.center().y() - knob_d * 0.5
+            painter.setBrush(QColor(15, 23, 42, int(28 * a3)))
+            painter.drawEllipse(QRectF(kx, ky + 1.0, knob_d, knob_d))
+            painter.setBrush(QColor(255, 255, 255, int(252 * a3)))
+            painter.drawEllipse(QRectF(kx, ky, knob_d, knob_d))
+            painter.restore()
+
+        # Row 4: Primary Coral Action Button(s) (stagger 0.68)
+        a4, dy4 = self._stagger_section(morph_v, 0.68)
+        if a4 > 0.02:
+            painter.save()
+            painter.translate(0.0, dy4)
+            cfont = QFont("Microsoft YaHei UI", 10)
+            cfont.setBold(True)
+            painter.setFont(cfont)
+
+            cr = layout["cta_primary"]
+            cs = self._btn_scales["cta_primary"].value
+            cc = cr.center()
+            hov_p = self._hover_target == "cta_primary"
+            painter.save()
+            painter.translate(cc)
+            painter.scale(cs, cs)
+            painter.translate(-cc)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(228, 83, 99, int(44 * a4)))
+            painter.drawRoundedRect(cr.adjusted(-1.0, 2.0, 1.0, 3.5), 13.0, 13.0)
+
+            cgrad = QLinearGradient(cr.topLeft(), cr.bottomRight())
+            if hov_p:
+                cgrad.setColorAt(0.0, QColor(246, 114, 126, int(252 * a4)))
+                cgrad.setColorAt(1.0, QColor(234, 92, 108, int(252 * a4)))
+            else:
+                cgrad.setColorAt(0.0, QColor(242, 104, 118, int(250 * a4)))
+                cgrad.setColorAt(1.0, QColor(228, 83, 99, int(250 * a4)))
+            painter.setBrush(cgrad)
+            painter.drawRoundedRect(cr, 12.0, 12.0)
+
+            cta_label = "开始专注" if self.timer.state == "idle" else ("暂停" if self.timer.state == "running" else "继续")
+            painter.setPen(QColor(255, 255, 255, int(252 * a4)))
+            painter.drawText(cr, Qt.AlignmentFlag.AlignCenter, cta_label)
+            painter.restore()
+
+            sr = layout.get("cta_stop")
+            if sr is not None:
+                ss = self._btn_scales["cta_stop"].value
+                sc = sr.center()
+                hov_s = self._hover_target == "cta_stop"
+                painter.save()
+                painter.translate(sc)
+                painter.scale(ss, ss)
+                painter.translate(-sc)
+                painter.setPen(QPen(QColor(226, 214, 200, int(210 * a4)), 1.0))
+                painter.setBrush(QColor(243, 236, 228, int((255 if hov_s else 235) * a4)))
+                painter.drawRoundedRect(sr, 12.0, 12.0)
+                painter.setPen(QColor(94, 77, 66, int(245 * a4)))
+                painter.drawText(sr, Qt.AlignmentFlag.AlignCenter, "结束")
+                painter.restore()
+
+            painter.restore()
+
+    def get_diagnostics(self) -> dict[str, object]:
+        ax, ay = self.anchor_point()
+        card = self.current_card_rect()
+        return {
+            "visible": self.isVisible(),
+            "expanded": self._expanded,
+            "collapsing": self._collapsing,
+            "morph_value": round(self._morph_spring.value, 3),
+            "hover_value": round(self._hover_spring.value, 3),
+            "preset_slider": round(self._preset_slider_spring.value, 3),
+            "preset_active_alpha": round(self._preset_active_alpha.value, 3),
+            "custom_minutes": self._custom_minutes,
+            "auto_break": self.timer.auto_break,
+            "label": self.timer.label,
+            "timer_mode": self.timer.mode,
+            "timer_state": self.timer.state,
+            "formatted_time": self.timer.formatted_time(),
+            "anchor": [round(ax, 1), round(ay, 1)],
+            "canvas_size": [self.width(), self.height()],
+            "card_rect_local": [round(card.x(), 1), round(card.y(), 1), round(card.width(), 1), round(card.height(), 1)],
+            "anim_resize_count": self._anim_resize_count,
+            "anim_move_count": self._anim_move_count,
+            "user_hiding": self._user_hiding,
+            "vis_opacity": round(self._vis_opacity.value, 3),
+            "window_opacity": round(self.windowOpacity(), 3),
+        }

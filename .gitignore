@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Runtime / personal configuration & logs
+config.json
+*.tmp
+*.log
+
+# Raw large image drafts (cleaned assets live in assets/)
+assets/raw/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
