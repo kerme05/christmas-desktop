@@ -2,6 +2,12 @@
 
 Windows 10 / 11 互动式透明桌面圣诞小工具（基于 Python 3.10+、`PyQt6` 与 `pywin32` 构建）。保持全屏鼠标穿透与低资源占用，在桌面叠加多层次飘雪、窗口边缘积雪物理、卡通圣诞树与动态树灯、任务栏彩灯、滚雪球堆雪人、树下攒礼盒以及可爱冬日自定义番茄钟。
 
+## 在线交互 Demo
+
+无需安装 Python 环境，可直接通过 GitHub Pages 在浏览器中体验完整交互（支持三层飘雪、可拖拽/最小化模拟窗口积雪与冰凌、点击圣诞树抖雪、`Alt` 键避让透视、滚雪球堆雪人、拆礼盒纸条、冬日灵动岛番茄钟以及仿原生圆角托盘菜单）：
+
+- https://kerme05.github.io/christmas-desktop/
+
 ## 主要功能
 
 - **透明全屏置顶覆盖层（DPI 自适应 + 鼠标穿透）**：覆盖含任务栏在内的主屏幕区域，支持 Windows Per-Monitor V2 DPI 缩放适配；无交互区启用 `WS_EX_TRANSPARENT` 穿透，并在圣诞树、礼盒与成品雪人区域执行 Alpha 像素级热区判定。
@@ -73,6 +79,7 @@ christmas-desktop/
 │   ├── interaction.py      # 像素级穿透判定、滚雪球状态机与多元素互动协调器
 │   ├── system_monitor.py   # 全屏应用与电池电源状态监测
 │   └── config.py           # config.json 原子读写与防抖持久化
+├── docs/                   # GitHub Pages 网页版交互 Demo
 ├── requirements.txt
 ├── start.bat               # Windows 静默启动脚本
 └── run.bat                 # 命令行启动脚本

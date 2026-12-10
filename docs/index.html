@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Christmas Desktop — 在线交互 Demo</title>
+  <link rel="icon" href="assets/app_icon.ico" />
+  <link rel="stylesheet" href="demo.css" />
+</head>
+<body class="theme-forest">
+  <div id="desktop-stage" aria-label="Windows 11 圣诞桌面交互演示区">
+    <!-- Desktop background radial atmosphere -->
+    <div class="wallpaper-glow"></div>
+
+    <!-- Top compact interactive demo toolbar -->
+    <header id="demo-guide" role="region" aria-label="演示引导栏">
+      <div class="guide-brand">
+        <span class="guide-dot"></span>
+        <strong>Christmas Desktop Demo</strong>
+      </div>
+      <span class="guide-tip">
+        拖动窗口甩雪 · 点「—」最小化砸雪 · 鼠标快速扫雪 · 点击树/礼盒/雪花托盘（按住 <kbd>Alt</kbd> 穿透树后图标）
+      </span>
+      <div class="guide-actions">
+        <div class="theme-pills" role="group" aria-label="桌面壁纸氛围">
+          <button type="button" class="pill-mini active" data-theme="forest">🌲 冬夜</button>
+          <button type="button" class="pill-mini" data-theme="aurora">🌌 极光</button>
+          <button type="button" class="pill-mini" data-theme="hearth">🔥 暖炉</button>
+        </div>
+        <button type="button" class="btn-guide" id="btn-demo-pomo5" title="用 5 秒倒计时快速体验礼盒掉落">⏱️ 5s 掉礼盒</button>
+        <button type="button" class="btn-guide" id="btn-demo-snowman" title="快捷键 Ctrl+Shift+S 也可开启">⛄ 滚雪球</button>
+        <button type="button" class="btn-guide" id="btn-demo-debug" title="查看窗口顶边追踪与 Z-order 遮挡裁剪红线">🟥 调试红线</button>
+        <a class="btn-guide btn-gh" href="https://github.com/kerme05/christmas-desktop" target="_blank" rel="noopener">GitHub ↗</a>
+        <button type="button" class="btn-guide-close" id="btn-guide-close" aria-label="收起提示条">×</button>
+      </div>
+    </header>
+
+    <!-- Desktop shortcut icons (left column) -->
+    <div class="desktop-icons-col icons-left">
+      <button type="button" class="desk-icon" data-icon-action="restore-win1">
+        <span class="di-glyph di-folder">📁</span>
+        <span class="di-label">雪景窗口</span>
+      </button>
+      <button type="button" class="desk-icon" data-icon-action="restore-win2">
+        <span class="di-glyph di-note">📝</span>
+        <span class="di-label">冬日备忘</span>
+      </button>
+      <a class="desk-icon" href="https://github.com/kerme05/christmas-desktop" target="_blank" rel="noopener">
+        <span class="di-glyph di-gh">🎄</span>
+        <span class="di-label">GitHub 源码</span>
+      </a>
+    </div>
+
+    <!-- Desktop shortcut icons tucked on bottom-right (behind tree -> testable with Alt ghosting) -->
+    <div class="desktop-icons-col icons-right">
+      <button type="button" class="desk-icon" data-icon-action="behind-tree" data-icon-name="冬日相册">
+        <span class="di-glyph di-photo">🖼️</span>
+        <span class="di-label">冬日相册</span>
+      </button>
+      <button type="button" class="desk-icon" data-icon-action="behind-tree" data-icon-name="圣诞歌单">
+        <span class="di-glyph di-music">🎵</span>
+        <span class="di-label">圣诞歌单</span>
+      </button>
+    </div>
+
+    <!-- Mock Windows 11 Window #1 (lower Z-order initially to show occlusion clipping) -->
+    <section id="win-preview" class="mock-window" data-win-id="win1" style="left: 11.5%; top: 14%; width: 460px; z-index: 12;">
+      <div class="win-titlebar" data-drag-win="win1">
+        <div class="win-title">
+          <span class="win-app-dot"></span>
+          <span>Explorer · 桌面积雪实验室</span>
+        </div>
+        <div class="win-controls">
+          <button type="button" class="win-btn win-min" data-min-win="win1" title="最小化（触发整排雪块下砸）">—</button>
+        </div>
+      </div>
+      <div class="win-body">
+        <p class="win-lead">窗顶支持实时高度场（Heightmap）积雪、惯性甩雪与 Z-order 遮挡裁剪：</p>
+        <ul class="win-list">
+          <li><strong>快速拖动标题栏</strong>：触发惯性甩雪，碎雪团与雪雾顺着反方向飞散。</li>
+          <li><strong>点击右上角「—」最小化</strong>：整条窗顶积雪断裂为雪块下砸并撞击下方窗口或任务栏溅散。</li>
+          <li><strong>鼠标快速划过窗顶雪层</strong>：触发顺手扫雪微风带走局部雪粒。</li>
+          <li><strong>窗口静置约 8 秒</strong>：顶边积雪足够时会自动凝结晶莹窗角冰凌，移动时碎裂坠落。</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Mock Windows 11 Window #2 (higher Z-order, overlapping Window #1 cleanly) -->
+    <section id="win-notes" class="mock-window" data-win-id="win2" style="left: 31%; top: 27%; width: 390px; z-index: 14;">
+      <div class="win-titlebar" data-drag-win="win2">
+        <div class="win-title">
+          <span class="win-app-dot dot-amber"></span>
+          <span>Notes · 冬夜清单</span>
+        </div>
+        <div class="win-controls">
+          <button type="button" class="win-btn win-min" data-min-win="win2" title="最小化（触发雪块砸落）">—</button>
+        </div>
+      </div>
+      <div class="win-body">
+        <ul class="win-checklist">
+          <li><span class="chk">✓</span> 拖动窗口甩雪 &amp; 最小化砸雪验证</li>
+          <li><span class="chk">✓</span> 右下角点击圣诞树抖落树冠雪花</li>
+          <li><span class="chk">✓</span> 点击树下礼盒拆出星尘与暖心短句</li>
+          <li><span class="chk">✓</span> 点击任务栏白色雪花打开现代圆角菜单</li>
+        </ul>
+        <p class="win-subtip">点击本窗口或拖动位置可测试上下层窗口遮挡裁剪；最小化后可在下方任务栏点对应图标恢复。</p>
+      </div>
+    </section>
+
+    <!-- Fixed-envelope dynamic-island winter Pomodoro widget -->
+    <div id="pomodoro-root" aria-label="自定义冬日番茄钟">
+      <canvas id="pomo-canvas" width="356" height="380"></canvas>
+
+      <!-- Interactive hit layer aligned inside fixed 356x380 envelope -->
+      <div id="pomo-collapsed-hit" title="点击展开自定义设置（可按住拖拽位置）">
+        <div id="pomo-hover-actions">
+          <button type="button" class="pomo-mini-btn" id="pomo-mini-toggle" title="开始 / 暂停专注" aria-label="开始或暂停">
+            <svg viewBox="0 0 16 16" width="11" height="11"><path id="pomo-mini-toggle-path" d="M5 3.5L12.5 8L5 12.5Z" fill="currentColor"/></svg>
+          </button>
+          <button type="button" class="pomo-mini-btn" id="pomo-mini-reset" title="重置计时" aria-label="重置">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12.5 6A4.8 4.8 0 1 0 12.8 10"/><path d="M12.7 3.3V6.3H9.7"/></svg>
+          </button>
+          <button type="button" class="pomo-mini-btn" id="pomo-mini-expand" title="展开自定义时间" aria-label="展开设置">
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><circle cx="4" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12" cy="8" r="1.3"/></svg>
+          </button>
+          <button type="button" class="pomo-mini-btn pomo-mini-hide" id="pomo-mini-hide" title="关闭番茄钟（可在托盘重新开启）" aria-label="关闭番茄钟">
+            <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4L12 12M12 4L4 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="pomo-expanded-panel" aria-hidden="true">
+        <div class="pomo-exp-row pomo-exp-header" id="pomo-exp-drag-handle">
+          <div class="pomo-exp-title-wrap">
+            <span class="pomo-exp-bell" id="pomo-exp-icon">🔔</span>
+            <span class="pomo-exp-title">冬日专注钟</span>
+            <span class="pomo-status-badge" id="pomo-exp-badge">25:00</span>
+          </div>
+          <div class="pomo-exp-winbtns">
+            <button type="button" class="pomo-hdr-btn" id="pomo-btn-collapse" title="收起为迷你挂件" aria-label="收起">▾</button>
+            <button type="button" class="pomo-hdr-btn pomo-hdr-close" id="pomo-btn-hide" title="关闭番茄钟挂件" aria-label="关闭">×</button>
+          </div>
+        </div>
+
+        <div class="pomo-exp-row pomo-preset-track" id="pomo-preset-track">
+          <div class="pomo-preset-slider" id="pomo-preset-slider"></div>
+          <button type="button" class="pomo-preset-btn" data-mins="15" data-idx="0">15 分</button>
+          <button type="button" class="pomo-preset-btn active" data-mins="25" data-idx="1">25 分</button>
+          <button type="button" class="pomo-preset-btn" data-mins="45" data-idx="2">45 分</button>
+          <button type="button" class="pomo-preset-btn" data-mins="60" data-idx="3">60 分</button>
+        </div>
+
+        <div class="pomo-exp-row pomo-stepper-row">
+          <button type="button" class="pomo-step-btn" id="pomo-btn-minus" title="减少 1 分钟（Shift 减 5）">−</button>
+          <div class="pomo-mins-center">
+            <input type="number" id="pomo-custom-input" min="1" max="180" value="25" aria-label="自定义专注分钟数" />
+            <span class="pomo-mins-unit">分钟</span>
+            <button type="button" class="pomo-quick5-btn" id="pomo-btn-5s" title="立刻体验 5 秒专注倒计时并掉落礼盒">5s试玩</button>
+          </div>
+          <button type="button" class="pomo-step-btn" id="pomo-btn-plus" title="增加 1 分钟（Shift 加 5）">+</button>
+        </div>
+
+        <div class="pomo-exp-row pomo-tag-wrap">
+          <input type="text" id="pomo-label-input" maxlength="24" placeholder="专注小标签（如：写代码，可留空）" aria-label="专注标签" />
+          <label class="pomo-break-row" for="pomo-auto-break">
+            <span>完成后自动开启 5 分钟休息</span>
+            <span class="pomo-switch">
+              <input type="checkbox" id="pomo-auto-break" />
+              <span class="pomo-switch-track"><span class="pomo-switch-knob"></span></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="pomo-exp-row pomo-cta-row">
+          <button type="button" class="pomo-cta-primary" id="pomo-btn-primary">开始专注</button>
+          <button type="button" class="pomo-cta-stop hidden" id="pomo-btn-stop">结束</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Full-viewport 60fps overlay canvas -->
+    <canvas id="overlay-canvas"></canvas>
+
+    <!-- Toast feedback banner -->
+    <div id="demo-toast" role="status" aria-live="polite"></div>
+
+    <!-- Custom modern frosted rounded tray menu + secondary submenu + gift context menu -->
+    <div id="tray-menu-root" class="tray-card hidden" role="menu" aria-label="系统托盘控制菜单">
+      <div class="tray-hi-slider" id="tray-root-slider"></div>
+      <div id="tray-menu-rows" class="tray-rows"></div>
+    </div>
+    <div id="tray-submenu-root" class="tray-card tray-sub hidden" role="menu" aria-label="子菜单">
+      <div class="tray-hi-slider" id="tray-sub-slider"></div>
+      <div id="tray-submenu-rows" class="tray-rows"></div>
+    </div>
+    <div id="gift-ctx-menu" class="tray-card gift-ctx hidden" role="menu">
+      <button type="button" class="gift-ctx-btn" id="btn-remove-gift">收起此礼盒</button>
+    </div>
+
+    <!-- Simulated Windows 11 taskbar -->
+    <footer id="taskbar" aria-label="模拟 Windows 11 任务栏">
+      <div class="tb-left">
+        <span class="tb-win-logo" title="Christmas Desktop Web Demo">
+          <span></span><span></span><span></span><span></span>
+        </span>
+      </div>
+      <div class="tb-center">
+        <button type="button" class="tb-app active" data-tb-win="win1" title="切换 / 恢复雪景窗口">
+          <span class="tb-app-ico">📁</span>
+          <span class="tb-app-txt">雪景实验室</span>
+        </button>
+        <button type="button" class="tb-app active" data-tb-win="win2" title="切换 / 恢复冬日清单">
+          <span class="tb-app-ico">📝</span>
+          <span class="tb-app-txt">冬夜清单</span>
+        </button>
+      </div>
+      <div class="tb-right">
+        <button type="button" id="tray-btn" class="tb-tray-btn pulse-hint" title="点击雪花图标打开自定义圆角菜单">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2.5V21.5M3.8 7.2L20.2 16.8M20.2 7.2L3.8 16.8" />
+            <path d="M9.6 4.8L12 7.1L14.4 4.8M9.6 19.2L12 16.9L14.4 19.2" />
+            <path d="M4.6 10.2L7.7 9.5L7.1 6.4M16.9 17.6L16.3 14.5L19.4 13.8" />
+            <path d="M19.4 10.2L16.3 9.5L16.9 6.4M7.1 17.6L7.7 14.5L4.6 13.8" />
+          </svg>
+        </button>
+        <div class="tb-clock">
+          <div id="tb-time">20:26</div>
+          <div id="tb-date">2026/12/24</div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="demo.js"></script>
+</body>
+</html>
