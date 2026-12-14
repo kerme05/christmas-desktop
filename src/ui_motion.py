@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
+import math
 
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
@@ -113,6 +115,7 @@ class SpringPhysics:
 class _OdometerSlot:
     prev_char: str
     curr_char: str
+    direction: int = 1
     spring: SpringPhysics = field(
         default_factory=lambda: SpringPhysics(1.0, 1.0, stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
     )
@@ -131,8 +134,9 @@ class OdometerDisplay:
     def text(self) -> str:
         return self._text
 
-    def set_text(self, text: str, animate: bool = True) -> None:
+    def set_text(self, text: str, animate: bool = True, direction: int = 1) -> None:
         new_text = str(text)
+        dir_sign = -1 if int(direction) < 0 else 1
         if new_text == self._text and len(self._slots) == len(new_text):
             return
 
@@ -145,10 +149,10 @@ class OdometerDisplay:
                 old_ch = prev_text[old_idx] if (0 <= old_idx < len(prev_text)) else ""
                 if animate and ch.isdigit() and old_ch != ch:
                     sp = SpringPhysics(0.0, 1.0, stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
-                    new_slots.append(_OdometerSlot(prev_char=old_ch or " ", curr_char=ch, spring=sp))
+                    new_slots.append(_OdometerSlot(prev_char=old_ch or " ", curr_char=ch, direction=dir_sign, spring=sp))
                 else:
                     sp = SpringPhysics(1.0, 1.0, stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
-                    new_slots.append(_OdometerSlot(prev_char=ch, curr_char=ch, spring=sp))
+                    new_slots.append(_OdometerSlot(prev_char=ch, curr_char=ch, direction=dir_sign, spring=sp))
             self._slots = new_slots
             self._text = new_text
             return
@@ -160,11 +164,13 @@ class OdometerDisplay:
             if ch.isdigit() or slot.curr_char.isdigit():
                 slot.prev_char = slot.curr_char
                 slot.curr_char = ch
+                slot.direction = dir_sign
                 slot.spring.snap(0.0)
                 slot.spring.set_target(1.0)
             else:
                 slot.prev_char = ch
                 slot.curr_char = ch
+                slot.direction = dir_sign
                 slot.spring.snap(1.0)
         self._text = new_text
 
@@ -244,7 +250,7 @@ class OdometerDisplay:
 
             out_alpha = clamp(1.0 - p, 0.0, 1.0)
             if out_alpha > 0.02 and slot.prev_char.strip():
-                dy_out = -p * roll_distance
+                dy_out = -p * roll_distance * slot.direction
                 c_out = QColor(color.red(), color.green(), color.blue(), int(round(base_alpha * out_alpha)))
                 painter.setPen(c_out)
                 painter.drawText(
@@ -255,7 +261,7 @@ class OdometerDisplay:
 
             in_alpha = clamp(p, 0.0, 1.0)
             if in_alpha > 0.02:
-                dy_in = (1.0 - p) * roll_distance
+                dy_in = (1.0 - p) * roll_distance * slot.direction
                 c_in = QColor(color.red(), color.green(), color.blue(), int(round(base_alpha * in_alpha)))
                 painter.setPen(c_in)
                 painter.drawText(
@@ -306,3 +312,258 @@ def draw_soft_shadow(
         painter.setBrush(QColor(15, 23, 42, a))
         painter.drawRoundedRect(sr, r, r)
     painter.restore()
+
+
+class WormStretchSpring:
+    """Dual-spring span with fast leading edge and trailing follow-through (DawnUI stretch)."""
+
+    LEAD_STIFFNESS: float = 520.0
+    LEAD_DAMPING: float = 30.0
+    TRAIL_STIFFNESS: float = 280.0
+    TRAIL_DAMPING: float = 23.0
+
+    def __init__(self, start: float = 0.0, end: float = 0.0) -> None:
+        self._start_sp = SpringPhysics(
+            start, start, stiffness=self.LEAD_STIFFNESS, damping=self.LEAD_DAMPING
+        )
+        self._end_sp = SpringPhysics(
+            end, end, stiffness=self.TRAIL_STIFFNESS, damping=self.TRAIL_DAMPING
+        )
+
+    @property
+    def span(self) -> tuple[float, float]:
+        """Current `(start, end)` values."""
+        return (self._start_sp.value, self._end_sp.value)
+
+    def set_span(self, start: float, end: float, snap: bool = False) -> None:
+        """Retarget `[start, end]` assigning fast spring to leading edge and slow spring to trailing edge."""
+        s = float(start)
+        e = float(end)
+        if snap:
+            self._start_sp.snap(s)
+            self._end_sp.snap(e)
+            return
+
+        prev_mid = 0.5 * (self._start_sp.value + self._end_sp.value)
+        new_mid = 0.5 * (s + e)
+        if new_mid >= prev_mid:
+            self._end_sp.stiffness, self._end_sp.damping = self.LEAD_STIFFNESS, self.LEAD_DAMPING
+            self._start_sp.stiffness, self._start_sp.damping = self.TRAIL_STIFFNESS, self.TRAIL_DAMPING
+        else:
+            self._start_sp.stiffness, self._start_sp.damping = self.LEAD_STIFFNESS, self.LEAD_DAMPING
+            self._end_sp.stiffness, self._end_sp.damping = self.TRAIL_STIFFNESS, self.TRAIL_DAMPING
+        self._start_sp.set_target(s)
+        self._end_sp.set_target(e)
+
+    def step(self, dt: float) -> tuple[float, float]:
+        """Advance both edge springs and return current `(start, end)`."""
+        return (self._start_sp.step(dt), self._end_sp.step(dt))
+
+    def is_settled(self) -> bool:
+        """Return True when both span boundaries have settled."""
+        return self._start_sp.is_settled() and self._end_sp.is_settled()
+
+
+class SafeTriangleGuard:
+    """Safe-triangle pointer guard preventing diagonal submenu overshoot (DawnUI 07·08)."""
+
+    def __init__(self, max_samples: int = 6) -> None:
+        self._samples: deque[tuple[float, float, float]] = deque(maxlen=max(2, int(max_samples)))
+        self._hold_started_at: float | None = None
+
+    def record(self, x: float, y: float, now: float) -> None:
+        """Record cursor coordinates `(x, y)` at monotonic timestamp `now`."""
+        self._samples.append((float(x), float(y), float(now)))
+
+    def reset(self) -> None:
+        """Clear recorded samples and active hold timer."""
+        self._samples.clear()
+        self._hold_started_at = None
+
+    @staticmethod
+    def point_in_triangle(
+        px: float,
+        py: float,
+        ax: float,
+        ay: float,
+        bx: float,
+        by: float,
+        cx: float,
+        cy: float,
+    ) -> bool:
+        """Return True if point `(px, py)` lies inside or on triangle `ABC`."""
+
+        def _sign(x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> float:
+            return (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3)
+
+        d1 = _sign(px, py, ax, ay, bx, by)
+        d2 = _sign(px, py, bx, by, cx, cy)
+        d3 = _sign(px, py, cx, cy, ax, ay)
+        has_neg = (d1 < -1e-6) or (d2 < -1e-6) or (d3 < -1e-6)
+        has_pos = (d1 > 1e-6) or (d2 > 1e-6) or (d3 > 1e-6)
+        return not (has_neg and has_pos)
+
+    def _pick_anchor(
+        self,
+        sub_left: float,
+        sub_right: float,
+        now: float,
+    ) -> tuple[float, float, float] | None:
+        if not self._samples:
+            return None
+        # Prefer an anchor from ~60-180ms ago outside submenu horizontal band.
+        candidates = list(self._samples)
+        for sx, sy, st in candidates:
+            age = now - st
+            if 0.04 <= age <= 0.22 and not (sub_left <= sx <= sub_right):
+                return (sx, sy, st)
+        for sx, sy, st in candidates:
+            if not (sub_left <= sx <= sub_right):
+                return (sx, sy, st)
+        return candidates[0]
+
+    def should_hold(
+        self,
+        cur_x: float,
+        cur_y: float,
+        sub_left: float,
+        sub_top: float,
+        sub_right: float,
+        sub_bottom: float,
+        now: float,
+        max_hold: float = 0.30,
+    ) -> bool:
+        """Return True when pointer is heading toward the submenu inside the safe triangle."""
+        if sub_left <= cur_x <= sub_right and sub_top <= cur_y <= sub_bottom:
+            self._hold_started_at = None
+            return False
+
+        anchor = self._pick_anchor(sub_left, sub_right, now)
+        if anchor is None:
+            self._hold_started_at = None
+            return False
+
+        ax, ay, a_ts = anchor
+        last_ts = self._samples[-1][2]
+        if (now - last_ts) > max_hold:
+            self._hold_started_at = None
+            return False
+
+        if ax <= sub_left:
+            near_x = sub_left
+        elif ax >= sub_right:
+            near_x = sub_right
+        else:
+            near_x = sub_left if abs(ax - sub_left) <= abs(ax - sub_right) else sub_right
+
+        pad = 8.0
+        inside = self.point_in_triangle(
+            cur_x,
+            cur_y,
+            ax,
+            ay,
+            near_x,
+            sub_top - pad,
+            near_x,
+            sub_bottom + pad,
+        )
+        if not inside:
+            self._hold_started_at = None
+            return False
+
+        if self._hold_started_at is None:
+            self._hold_started_at = min(now, a_ts) if len(self._samples) == 1 else now
+        if (now - self._hold_started_at) > max_hold:
+            self._hold_started_at = None
+            return False
+        return True
+
+
+class IntentTooltipTracker:
+    """Velocity-gated hover-intent tooltip with warm-window sliding (DawnUI 07·19)."""
+
+    SLOW_SPEED_PX: float = 75.0
+    DWELL_TIME: float = 0.09
+    COOL_TIME: float = 0.50
+
+    def __init__(self) -> None:
+        self._active_key: str | None = None
+        self._dwell: float = 0.0
+        self._cool_left: float = 0.0
+        self._has_cursor: bool = False
+        self._prev_x: float = 0.0
+        self._prev_y: float = 0.0
+        self._cx_init: bool = False
+        self._opacity_sp = SpringPhysics(0.0, 0.0, stiffness=SPRING_POP[0], damping=SPRING_POP[1])
+        self._cx_sp = SpringPhysics(0.0, 0.0, stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
+
+    def reset(self) -> None:
+        """Immediately hide tooltip and clear warm/dwell timers."""
+        self._active_key = None
+        self._dwell = 0.0
+        self._cool_left = 0.0
+        self._has_cursor = False
+        self._cx_init = False
+        self._opacity_sp.snap(0.0)
+
+    def is_animating(self) -> bool:
+        """Return True while fade or horizontal slide springs are moving or tooltip is visible."""
+        return (
+            not self._opacity_sp.is_settled()
+            or not self._cx_sp.is_settled()
+            or self._active_key is not None
+            or self._cool_left > 0.0
+        )
+
+    def update(
+        self,
+        target_key: str | None,
+        target_cx: float,
+        cursor_x: float,
+        cursor_y: float,
+        dt: float,
+    ) -> tuple[str | None, float, float]:
+        """Advance intent tracker by `dt` seconds and return `(active_key, opacity, center_x)`."""
+        safe_dt = clamp(float(dt), 0.0001, 0.05)
+        if self._has_cursor:
+            speed = math.hypot(cursor_x - self._prev_x, cursor_y - self._prev_y) / safe_dt
+        else:
+            speed = 0.0
+        self._prev_x = float(cursor_x)
+        self._prev_y = float(cursor_y)
+        self._has_cursor = True
+
+        if target_key is None:
+            self._dwell = 0.0
+            if self._cool_left > 0.0:
+                self._cool_left = max(0.0, self._cool_left - safe_dt)
+            self._opacity_sp.set_target(0.0)
+            if self._opacity_sp.value < 0.03 and self._cool_left <= 0.0:
+                self._active_key = None
+        else:
+            is_warm = (self._active_key is not None) or (self._cool_left > 0.0)
+            if is_warm:
+                was_hidden = self._active_key is None
+                self._active_key = target_key
+                self._cool_left = self.COOL_TIME
+                self._opacity_sp.set_target(1.0)
+                if not self._cx_init or was_hidden:
+                    self._cx_sp.snap(target_cx)
+                    self._cx_init = True
+                else:
+                    self._cx_sp.set_target(target_cx)
+            elif speed < self.SLOW_SPEED_PX:
+                self._dwell += safe_dt
+                if self._dwell >= self.DWELL_TIME:
+                    self._active_key = target_key
+                    self._cool_left = self.COOL_TIME
+                    self._opacity_sp.set_target(1.0)
+                    self._cx_sp.snap(target_cx)
+                    self._cx_init = True
+            else:
+                self._dwell = max(0.0, self._dwell - safe_dt * 2.0)
+
+        op = clamp(self._opacity_sp.step(safe_dt), 0.0, 1.0)
+        cx = self._cx_sp.step(safe_dt)
+        shown_key = self._active_key if op > 0.02 else None
+        return (shown_key, op, cx)

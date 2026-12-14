@@ -27,9 +27,10 @@
           <button type="button" class="pill-mini" data-theme="aurora">🌌 极光</button>
           <button type="button" class="pill-mini" data-theme="hearth">🔥 暖炉</button>
         </div>
-        <button type="button" class="btn-guide" id="btn-demo-pomo5" title="用 5 秒倒计时快速体验礼盒掉落">⏱️ 5s 掉礼盒</button>
-        <button type="button" class="btn-guide" id="btn-demo-snowman" title="快捷键 Ctrl+Shift+S 也可开启">⛄ 滚雪球</button>
-        <button type="button" class="btn-guide" id="btn-demo-debug" title="查看窗口顶边追踪与 Z-order 遮挡裁剪红线">🟥 调试红线</button>
+        <button type="button" class="btn-guide" id="btn-demo-pomo5" data-tip="5 秒倒计时掉礼盒" title="用 5 秒倒计时快速体验礼盒掉落">⏱️ 5s 掉礼盒</button>
+        <button type="button" class="btn-guide" id="btn-demo-snowman" data-tip="两阶段滚雪球堆雪人" data-kbd="Ctrl+Shift+S" data-need-shift="1" title="快捷键 Ctrl+Shift+S 也可开启">⛄ 滚雪球</button>
+        <button type="button" class="btn-guide" id="btn-demo-sleigh" data-tip="放飞整点驯鹿雪橇彩蛋" title="在屏幕上方放飞金色圣诞雪橇彩蛋">🦌 放飞雪橇</button>
+        <button type="button" class="btn-guide" id="btn-demo-debug" data-tip="窗口顶边追踪与遮挡裁剪" data-kbd="Ctrl+Shift+D" data-need-shift="1" title="查看窗口顶边追踪与 Z-order 遮挡裁剪红线">🟥 调试红线</button>
         <a class="btn-guide btn-gh" href="https://github.com/kerme05/christmas-desktop" target="_blank" rel="noopener">GitHub ↗</a>
         <button type="button" class="btn-guide-close" id="btn-guide-close" aria-label="收起提示条">×</button>
       </div>
@@ -109,21 +110,21 @@
 
     <!-- Fixed-envelope dynamic-island winter Pomodoro widget -->
     <div id="pomodoro-root" aria-label="自定义冬日番茄钟">
-      <canvas id="pomo-canvas" width="356" height="380"></canvas>
+      <canvas id="pomo-canvas" width="356" height="406"></canvas>
 
-      <!-- Interactive hit layer aligned inside fixed 356x380 envelope -->
+      <!-- Interactive hit layer aligned inside fixed 356x406 envelope -->
       <div id="pomo-collapsed-hit" title="点击展开自定义设置（可按住拖拽位置）">
         <div id="pomo-hover-actions">
-          <button type="button" class="pomo-mini-btn" id="pomo-mini-toggle" title="开始 / 暂停专注" aria-label="开始或暂停">
+          <button type="button" class="pomo-mini-btn" id="pomo-mini-toggle" data-tip="开始 / 暂停专注" aria-label="开始或暂停">
             <svg viewBox="0 0 16 16" width="11" height="11"><path id="pomo-mini-toggle-path" d="M5 3.5L12.5 8L5 12.5Z" fill="currentColor"/></svg>
           </button>
-          <button type="button" class="pomo-mini-btn" id="pomo-mini-reset" title="重置计时" aria-label="重置">
+          <button type="button" class="pomo-mini-btn" id="pomo-mini-reset" data-tip="重置计时" aria-label="重置">
             <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12.5 6A4.8 4.8 0 1 0 12.8 10"/><path d="M12.7 3.3V6.3H9.7"/></svg>
           </button>
-          <button type="button" class="pomo-mini-btn" id="pomo-mini-expand" title="展开自定义时间" aria-label="展开设置">
+          <button type="button" class="pomo-mini-btn" id="pomo-mini-expand" data-tip="展开自定义时长" aria-label="展开设置">
             <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><circle cx="4" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12" cy="8" r="1.3"/></svg>
           </button>
-          <button type="button" class="pomo-mini-btn pomo-mini-hide" id="pomo-mini-hide" title="关闭番茄钟（可在托盘重新开启）" aria-label="关闭番茄钟">
+          <button type="button" class="pomo-mini-btn pomo-mini-hide" id="pomo-mini-hide" data-tip="关闭番茄钟挂件" aria-label="关闭番茄钟">
             <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4L12 12M12 4L4 12"/></svg>
           </button>
         </div>
@@ -142,6 +143,14 @@
           </div>
         </div>
 
+        <div class="pomo-exp-row pomo-tab-bar" id="pomo-tab-bar" role="tablist" aria-label="番茄钟功能切换">
+          <div class="pomo-tab-slider" id="pomo-tab-slider"></div>
+          <button type="button" class="pomo-tab-btn active" role="tab" aria-selected="true" data-pomo-tab="focus" data-tidx="0">⏱ 专注</button>
+          <button type="button" class="pomo-tab-btn" role="tab" aria-selected="false" data-pomo-tab="sound" data-tidx="1">🎵 白噪音</button>
+          <button type="button" class="pomo-tab-btn" role="tab" aria-selected="false" data-pomo-tab="journal" data-tidx="2">📖 手账</button>
+        </div>
+
+        <div class="pomo-tab-pane active" id="pomo-pane-focus" aria-hidden="false">
         <div class="pomo-exp-row pomo-preset-track" id="pomo-preset-track">
           <div class="pomo-preset-slider" id="pomo-preset-slider"></div>
           <button type="button" class="pomo-preset-btn" data-mins="15" data-idx="0">15 分</button>
@@ -151,17 +160,37 @@
         </div>
 
         <div class="pomo-exp-row pomo-stepper-row">
-          <button type="button" class="pomo-step-btn" id="pomo-btn-minus" title="减少 1 分钟（Shift 减 5）">−</button>
-          <div class="pomo-mins-center">
-            <input type="number" id="pomo-custom-input" min="1" max="180" value="25" aria-label="自定义专注分钟数" />
-            <span class="pomo-mins-unit">分钟</span>
-            <button type="button" class="pomo-quick5-btn" id="pomo-btn-5s" title="立刻体验 5 秒专注倒计时并掉落礼盒">5s试玩</button>
+          <button type="button" class="pomo-step-btn" id="pomo-btn-minus" title="减少分钟（长按自动换挡 ×1 / ×5 / ×25）">
+            <span>−</span>
+            <svg class="pomo-gear-ring" viewBox="0 0 38 38" aria-hidden="true"><rect class="gear-arc" x="1.5" y="1.5" width="35" height="35" rx="10"/></svg>
+          </button>
+          <div class="pomo-mins-center" id="pomo-mins-scrub" title="左右拖拽微调，或点击输入算式如 12*2">
+            <span class="pomo-gear-pill" id="pomo-gear-pill">×1</span>
+            <div class="pomo-mins-line" id="pomo-mins-line">
+              <input type="text" inputmode="numeric" id="pomo-custom-input" value="25" aria-label="自定义专注分钟数" />
+              <span class="pomo-mins-unit">分钟</span>
+              <button type="button" class="pomo-reset-dot" id="pomo-reset-dot" title="恢复默认 25 分钟" aria-label="恢复默认 25 分钟"></button>
+              <button type="button" class="pomo-quick5-btn" id="pomo-btn-5s" title="立刻体验 5 秒专注倒计时并掉落礼盒">5s试玩</button>
+            </div>
+            <div class="pomo-scrub-ruler" id="pomo-scrub-ruler" aria-hidden="true"></div>
           </div>
-          <button type="button" class="pomo-step-btn" id="pomo-btn-plus" title="增加 1 分钟（Shift 加 5）">+</button>
+          <button type="button" class="pomo-step-btn" id="pomo-btn-plus" title="增加分钟（长按自动换挡 ×1 / ×5 / ×25）">
+            <span>+</span>
+            <svg class="pomo-gear-ring" viewBox="0 0 38 38" aria-hidden="true"><rect class="gear-arc" x="1.5" y="1.5" width="35" height="35" rx="10"/></svg>
+          </button>
         </div>
 
         <div class="pomo-exp-row pomo-tag-wrap">
-          <input type="text" id="pomo-label-input" maxlength="24" placeholder="专注小标签（如：写代码，可留空）" aria-label="专注标签" />
+          <div class="pomo-tag-input-box">
+            <input type="text" id="pomo-label-input" maxlength="24" placeholder="专注小标签（如：写代码，可留空）" aria-label="专注标签" />
+            <div class="pomo-tag-ring" id="pomo-tag-ring" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18">
+                <circle class="ring-bg" cx="10" cy="10" r="7.5" />
+                <circle class="ring-fg" id="pomo-tag-ring-fg" cx="10" cy="10" r="7.5" />
+              </svg>
+              <span class="pomo-tag-rem" id="pomo-tag-rem"></span>
+            </div>
+          </div>
           <label class="pomo-break-row" for="pomo-auto-break">
             <span>完成后自动开启 5 分钟休息</span>
             <span class="pomo-switch">
@@ -175,6 +204,75 @@
           <button type="button" class="pomo-cta-primary" id="pomo-btn-primary">开始专注</button>
           <button type="button" class="pomo-cta-stop hidden" id="pomo-btn-stop">结束</button>
         </div>
+        </div>
+
+        <div class="pomo-tab-pane" id="pomo-pane-sound" aria-hidden="true">
+          <div class="vernier-subtitle">
+            <span>游标卡尺精密调音 · 垂直拉远换挡</span>
+            <span class="vernier-gear-badge" id="pomo-vernier-gear">1×</span>
+          </div>
+          <div class="vernier-list" id="pomo-vernier-list">
+            <div class="vernier-row" data-track="fireplace">
+              <div class="vernier-head">
+                <span class="vernier-name">🔥 壁炉木柴</span>
+                <span class="vernier-val" data-track-val="fireplace">0%</span>
+              </div>
+              <div class="vernier-track" data-track="fireplace">
+                <div class="vernier-ticks" aria-hidden="true"></div>
+                <div class="vernier-fill"></div>
+                <div class="vernier-thumb"></div>
+                <div class="vernier-loupe">0%</div>
+              </div>
+            </div>
+            <div class="vernier-row" data-track="wind">
+              <div class="vernier-head">
+                <span class="vernier-name">🌬️ 窗外风雪</span>
+                <span class="vernier-val" data-track-val="wind">0%</span>
+              </div>
+              <div class="vernier-track" data-track="wind">
+                <div class="vernier-ticks" aria-hidden="true"></div>
+                <div class="vernier-fill"></div>
+                <div class="vernier-thumb"></div>
+                <div class="vernier-loupe">0%</div>
+              </div>
+            </div>
+            <div class="vernier-row" data-track="musicbox">
+              <div class="vernier-head">
+                <span class="vernier-name">🎶 轻柔八音盒</span>
+                <span class="vernier-val" data-track-val="musicbox">0%</span>
+              </div>
+              <div class="vernier-track" data-track="musicbox">
+                <div class="vernier-ticks" aria-hidden="true"></div>
+                <div class="vernier-fill"></div>
+                <div class="vernier-thumb"></div>
+                <div class="vernier-loupe">0%</div>
+              </div>
+            </div>
+          </div>
+          <label class="pomo-break-row" for="pomo-sound-auto">
+            <span>仅在专注倒计时期间自动伴奏</span>
+            <span class="pomo-switch">
+              <input type="checkbox" id="pomo-sound-auto" checked />
+              <span class="pomo-switch-track"><span class="pomo-switch-knob"></span></span>
+            </span>
+          </label>
+          <div class="pomo-cta-row">
+            <button type="button" class="pomo-cta-primary" id="pomo-sound-preview">🎧 试听当前混音</button>
+            <button type="button" class="pomo-cta-stop" id="pomo-sound-mute">静音</button>
+          </div>
+        </div>
+
+        <div class="pomo-tab-pane" id="pomo-pane-journal" aria-hidden="true">
+          <div class="journal-stats" id="pomo-journal-stats">累计专注 0 分钟 · 已完成 0 次</div>
+          <div class="journal-stamps" id="pomo-stamps-row" aria-label="近7日雪花打卡"></div>
+          <div class="fisheye-hdr">冬日来信回忆（移动指针放大 · 点击重温）</div>
+          <div class="fisheye-list" id="pomo-fisheye-list" role="listbox" aria-label="已拆礼盒纸条列表"></div>
+          <div class="self-note-box">
+            <input type="text" id="pomo-self-note-input" maxlength="40" placeholder="写一句给下次专注结束的自己（限40字）..." aria-label="给下次专注结束的自己留言" />
+            <button type="button" class="self-note-btn" id="pomo-self-note-save">存入</button>
+          </div>
+          <div class="self-note-hint" id="pomo-self-note-status"></div>
+        </div>
       </div>
     </div>
 
@@ -183,6 +281,13 @@
 
     <!-- Toast feedback banner -->
     <div id="demo-toast" role="status" aria-live="polite"></div>
+
+    <!-- DawnUI Intent Tooltip (hover velocity-gated + warm-window sliding) -->
+    <div id="dawn-intent-tip" class="dawn-intent-tip" aria-hidden="true">
+      <span id="dawn-intent-text"></span>
+      <kbd id="dawn-intent-kbd"></kbd>
+      <span class="dawn-intent-arrow"></span>
+    </div>
 
     <!-- Custom modern frosted rounded tray menu + secondary submenu + gift context menu -->
     <div id="tray-menu-root" class="tray-card hidden" role="menu" aria-label="系统托盘控制菜单">
@@ -195,6 +300,42 @@
     </div>
     <div id="gift-ctx-menu" class="tray-card gift-ctx hidden" role="menu">
       <button type="button" class="gift-ctx-btn" id="btn-remove-gift">收起此礼盒</button>
+    </div>
+
+    <!-- DawnUI 07·36 Nonlinear Snooze Picker modal -->
+    <div id="snooze-modal" class="dawn-modal hidden" role="dialog" aria-modal="false" aria-label="稍后恢复免打扰">
+      <div class="dawn-modal-head">
+        <div class="dawn-modal-title">🌙 稍后恢复免打扰</div>
+        <span class="snooze-dur-badge" id="snooze-dur-badge">1 小时</span>
+      </div>
+      <div class="snooze-resume-hint" id="snooze-resume-hint">预计恢复时间：--:--</div>
+      <div class="snooze-ruler" id="snooze-ruler">
+        <div class="snooze-night-band" id="snooze-night-band" title="夜间休息时段"></div>
+        <div class="snooze-track-fill" id="snooze-track-fill"></div>
+        <div class="snooze-thumb" id="snooze-thumb"></div>
+      </div>
+      <div class="snooze-scale-labels" aria-hidden="true">
+        <span>15分</span><span>1小时</span><span>4小时</span><span>8小时</span><span>16小时</span>
+      </div>
+      <div class="snooze-presets" id="snooze-presets"></div>
+      <div class="dawn-modal-actions">
+        <button type="button" class="dawn-btn-sec" id="snooze-cancel">取消</button>
+        <button type="button" class="dawn-btn-pri" id="snooze-confirm">进入免打扰休眠</button>
+      </div>
+    </div>
+
+    <!-- DawnUI 07·16 Custom Hotkey Recorder modal -->
+    <div id="hotkey-modal" class="dawn-modal hidden" role="dialog" aria-modal="false" aria-label="自定义快捷键">
+      <div class="dawn-modal-head">
+        <div class="dawn-modal-title">⌨️ 自定义全局快捷键</div>
+        <button type="button" class="pomo-hdr-btn" id="hotkey-close" aria-label="关闭">×</button>
+      </div>
+      <div class="hotkey-rows" id="hotkey-rows"></div>
+      <div class="hotkey-status" id="hotkey-status">点击某一项的「录制」，按下组合键后松开即生效（Backspace 清空）</div>
+      <div class="dawn-modal-actions">
+        <button type="button" class="dawn-btn-sec" id="hotkey-reset">恢复默认</button>
+        <button type="button" class="dawn-btn-pri" id="hotkey-done">完成</button>
+      </div>
     </div>
 
     <!-- Simulated Windows 11 taskbar -->

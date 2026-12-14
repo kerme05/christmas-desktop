@@ -12,6 +12,7 @@ config.json
 
 # Raw large image drafts (cleaned assets live in assets/)
 assets/raw/
+assets/sfx/_ambient_*.wav
 
 # OS metadata
 .DS_Store

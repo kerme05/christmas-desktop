@@ -478,7 +478,11 @@ class GiftManager:
         sound: SoundPlayer,
         drop_interval_seconds: float = 3600.0,
         notes: list[str] | None = None,
+        opened_note_history: list[str] | None = None,
+        next_self_note: str = "",
         on_gifts_changed: Callable[[], None] | None = None,
+        on_note_opened: Callable[[str], None] | None = None,
+        on_self_note_consumed: Callable[[], None] | None = None,
         seed: int | None = None,
     ) -> None:
         gifts_dir = assets_dir / "gifts"
@@ -497,6 +501,8 @@ class GiftManager:
         if not self.notes:
             self.notes = list(DEFAULT_GIFT_NOTES)
         self._on_gifts_changed = on_gifts_changed
+        self._on_note_opened = on_note_opened
+        self._on_self_note_consumed = on_self_note_consumed
         self._rng = random.Random(seed)
 
         self.gifts: list[GiftItem] = []
@@ -507,8 +513,41 @@ class GiftManager:
         self._sparkles: list[CelebrationSparkle] = []
         self._note_deck: list[str] = []
 
+        self.opened_note_history: list[str] = []
+        if opened_note_history:
+            seen: set[str] = set()
+            for item in opened_note_history:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        self.opened_note_history.append(cleaned)
+                        if len(self.opened_note_history) >= 30:
+                            break
+        self.next_self_note: str = str(next_self_note).strip()[:40]
+
         self.gift_open_count: int = 0
         self.last_note_text: str | None = None
+
+    def set_next_self_note(self, text: str) -> None:
+        self.next_self_note = str(text).strip()[:40]
+
+    def _record_opened_note(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        self.opened_note_history = [n for n in self.opened_note_history if n != cleaned]
+        self.opened_note_history.insert(0, cleaned)
+        if len(self.opened_note_history) > 30:
+            self.opened_note_history = self.opened_note_history[:30]
+
+    def flash_note_preview(self, text: str, anchor_x: float, anchor_y: float) -> None:
+        """Display an existing journal note as a warm floating card at `(anchor_x, anchor_y)`."""
+        cleaned = str(text).strip()
+        if not cleaned:
+            return
+        self.active_note = FloatingNote(text=cleaned, anchor_x=anchor_x, anchor_y=anchor_y)
+        self.last_note_text = cleaned
 
     def load_from_config(self, entries: list[dict[str, int]]) -> None:
         """Restore previously collected gifts directly in their slots without drop delay."""
@@ -683,10 +722,21 @@ class GiftManager:
             )
 
         self.sound.play("chime.mp3", volume=0.45)
-        text = self._next_note_text()
+        self_note = self.next_self_note.strip()
+        if self_note:
+            text = f"💌 给今天的自己：{self_note}"
+            self.next_self_note = ""
+            if self._on_self_note_consumed is not None:
+                self._on_self_note_consumed()
+        else:
+            text = self._next_note_text()
+
+        self._record_opened_note(text)
         self.active_note = FloatingNote(text=text, anchor_x=cx, anchor_y=gy - 8.0)
         self.gift_open_count += 1
         self.last_note_text = text
+        if self._on_note_opened is not None:
+            self._on_note_opened(text)
         return text
 
     def update(

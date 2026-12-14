@@ -22,6 +22,7 @@ from PyQt6.QtGui import (
 )
 
 from src.snow_physics import draw_icicle_shape
+from src.ui_motion import clamp
 
 TREE_POSITION_MODES = ("bottom_right", "bottom_left", "draggable")
 TREE_LIGHT_MODES = ("warm_gold", "festive_multi")
@@ -447,7 +448,14 @@ class FairyLightString:
         pm.setDevicePixelRatio(safe_dpr)
         self._wire_pixmap = pm
 
-    def paint(self, painter: QPainter, screen_width: float, taskbar_y: float, dpr: float = 1.0) -> None:
+    def paint(
+        self,
+        painter: QPainter,
+        screen_width: float,
+        taskbar_y: float,
+        dpr: float = 1.0,
+        glow_mult: float = 1.0,
+    ) -> None:
         if screen_width <= 20.0:
             return
         self._ensure_sprites(dpr)
@@ -455,6 +463,7 @@ class FairyLightString:
 
         base_y = taskbar_y + 1.0
         span_count = max(1, math.ceil(screen_width / self.SPAN_WIDTH))
+        g_mult = clamp(glow_mult, 0.25, 1.25)
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -472,7 +481,7 @@ class FairyLightString:
                 by = base_y + 4.0 * self.SAG_DEPTH * t * (1.0 - t)
                 pm, half = self._sprites[bulb_idx % len(self._sprites)]
                 breath = 0.68 + 0.32 * (0.5 + 0.5 * math.sin(self._time * 2.1 + bulb_idx * 0.85))
-                painter.setOpacity(breath)
+                painter.setOpacity(clamp(breath * g_mult, 0.22, 1.0))
                 painter.drawPixmap(QPointF(bx - half, by - half + 2.0), pm)
                 bulb_idx += 1
 
@@ -1030,9 +1039,16 @@ class ChristmasTreeDecoration:
         pm_m.setDevicePixelRatio(safe_dpr)
         self._mound_pixmap = pm_m
 
-    def _paint_dynamic_lights(self, painter: QPainter, top_local_y: float, dpr: float) -> None:
+    def _paint_dynamic_lights(
+        self,
+        painter: QPainter,
+        top_local_y: float,
+        dpr: float,
+        glow_mult: float = 1.0,
+    ) -> None:
         self._ensure_glow_sprites(dpr)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        g_mult = clamp(glow_mult, 0.25, 1.25)
 
         for lp in self._light_points:
             lx = lp.u * self.draw_w - self.draw_w * 0.5
@@ -1056,7 +1072,7 @@ class ChristmasTreeDecoration:
                 glow_r = max(5.5, lp.radius * self.draw_w * 1.18)
                 pm = self._glow_sprites[f"festive_{lp.color_idx}"]
 
-            painter.setOpacity(breath * self.current_opacity)
+            painter.setOpacity(clamp(breath * g_mult, 0.15, 1.0) * self.current_opacity)
             painter.drawPixmap(
                 QRectF(lx - glow_r, ly - glow_r, glow_r * 2.0, glow_r * 2.0),
                 pm,
@@ -1065,7 +1081,14 @@ class ChristmasTreeDecoration:
 
         painter.setOpacity(self.current_opacity)
 
-    def paint(self, painter: QPainter, dpr: float = 1.0, show_snow_mound: bool = True) -> None:
+    def paint(
+        self,
+        painter: QPainter,
+        dpr: float = 1.0,
+        show_snow_mound: bool = True,
+        glow_mult: float = 1.0,
+        warm_mult: float = 1.0,
+    ) -> None:
         self._ensure_ground_caches(dpr)
         painter.save()
         painter.setOpacity(self.current_opacity)
@@ -1085,11 +1108,12 @@ class ChristmasTreeDecoration:
 
         # Layer 3: Soft warm amber snow reflection beneath tree.
         breath = 0.85 + 0.15 * math.sin(self._light_time * 1.9)
+        w_mult = clamp(warm_mult, 0.2, 1.25)
         warm_rx = self.draw_w * 0.48
         warm_ry = max(9.5, self.draw_h * 0.068)
         warm_grad = QRadialGradient(QPointF(0.0, 0.0), warm_rx)
-        warm_grad.setColorAt(0.0, QColor(255, 198, 102, int(44 * breath * self.current_opacity)))
-        warm_grad.setColorAt(0.55, QColor(255, 174, 68, int(18 * breath * self.current_opacity)))
+        warm_grad.setColorAt(0.0, QColor(255, 198, 102, int(clamp(44 * breath * w_mult, 0, 90) * self.current_opacity)))
+        warm_grad.setColorAt(0.55, QColor(255, 174, 68, int(clamp(18 * breath * w_mult, 0, 50) * self.current_opacity)))
         warm_grad.setColorAt(1.0, QColor(255, 170, 60, 0))
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
@@ -1119,7 +1143,7 @@ class ChristmasTreeDecoration:
             painter.setBrush(QColor(246, 251, 255, dot.alpha))
             painter.drawEllipse(QPointF(sx, sy), dot.radius * 1.25, dot.radius * 0.78)
 
-        self._paint_dynamic_lights(painter, top_local_y, dpr)
+        self._paint_dynamic_lights(painter, top_local_y, dpr, glow_mult=glow_mult)
         painter.restore()
 
         # Layer 5: Stationary pre-rendered foreground snow mound burying the trunk base.

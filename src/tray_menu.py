@@ -37,7 +37,9 @@ from src.config import AppConfig, DebouncedConfigSaver
 from src.ui_motion import (
     SPRING_POP,
     SPRING_SLIDE,
+    SafeTriangleGuard,
     SpringPhysics,
+    WormStretchSpring,
     clamp,
     draw_soft_shadow,
     ease_in_cubic,
@@ -84,6 +86,8 @@ class MenuEntry:
     children: list[MenuEntry] | None = None
     close_on_click: bool = True
     danger: bool = False
+    guarded: bool = False
+    guard_label: str = ""
 
     def resolved_label(self) -> str:
         return self.label_getter() if self.label_getter is not None else self.label
@@ -229,6 +233,13 @@ def _draw_thin_icon(painter: QPainter, name: str, rect: QRectF, color: QColor) -
         arc_rect = QRectF(cx - 4.8, cy - 4.4, 9.6, 9.6)
         painter.drawArc(arc_rect, 128 * 16, 284 * 16)
         painter.drawLine(QPointF(cx, cy - 5.6), QPointF(cx, cy - 0.6))
+    elif name == "snooze":
+        moon = QPainterPath()
+        moon.moveTo(QPointF(cx + 1.2, cy - 5.4))
+        moon.cubicTo(QPointF(cx - 4.8, cy - 4.2), QPointF(cx - 4.8, cy + 4.4), QPointF(cx + 1.6, cy + 5.2))
+        moon.cubicTo(QPointF(cx - 1.4, cy + 3.0), QPointF(cx - 1.4, cy - 3.0), QPointF(cx + 1.2, cy - 5.4))
+        painter.drawPath(moon)
+        painter.drawPoint(QPointF(cx + 4.2, cy - 3.2))
 
     painter.restore()
 
@@ -244,6 +255,7 @@ class _FloatingMenuCard(QWidget):
     HEADER_H = 22
     MIN_CARD_W = 212
     CLOSE_DURATION = 0.14
+    GUARD_ARM_DURATION = 3.5
 
     def __init__(
         self,
@@ -288,10 +300,11 @@ class _FloatingMenuCard(QWidget):
         self._closing: bool = False
         self._close_elapsed: float = 0.0
 
-        # Smooth spring highlight tracking pill + vertical red bar
-        self._hi_y_spring = SpringPhysics(0.0, 0.0, stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
-        self._hi_h_spring = SpringPhysics(float(self.ROW_H), float(self.ROW_H), stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
+        # Smooth worm-stretch highlight tracking pill + vertical red bar
+        self._hi_span = WormStretchSpring(0.0, float(self.ROW_H))
         self._hi_alpha_spring = SpringPhysics(0.0, 0.0, stiffness=SPRING_SLIDE[0], damping=SPRING_SLIDE[1])
+        self._armed_key: str | None = None
+        self._armed_until: float = 0.0
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -317,6 +330,34 @@ class _FloatingMenuCard(QWidget):
                     return row
         return None
 
+    def _clear_armed(self) -> None:
+        self._armed_key = None
+        self._armed_until = 0.0
+
+    def _is_armed(self, key: str, now: float | None = None) -> bool:
+        if self._armed_key != key:
+            return False
+        t_now = time.monotonic() if now is None else now
+        if t_now >= self._armed_until:
+            self._clear_armed()
+            return False
+        return True
+
+    def _check_guarded_click(self, entry: MenuEntry) -> bool:
+        """Return True if guarded entry just entered armed confirmation (do not trigger yet)."""
+        if not entry.guarded:
+            self._clear_armed()
+            return False
+        now = time.monotonic()
+        if self._is_armed(entry.key, now):
+            self._clear_armed()
+            return False
+        self._armed_key = entry.key
+        self._armed_until = now + self.GUARD_ARM_DURATION
+        self._ensure_anim_running()
+        self.update()
+        return True
+
     def _sync_highlight_target(self, snap: bool = False) -> None:
         row = self._active_highlight_row()
         if row is None:
@@ -328,13 +369,11 @@ class _FloatingMenuCard(QWidget):
             return
 
         ty = row.rect.top()
-        th = row.rect.height()
+        tb = row.rect.bottom()
         if snap or self._hi_alpha_spring.value < 0.05:
-            self._hi_y_spring.snap(ty)
-            self._hi_h_spring.snap(th)
+            self._hi_span.set_span(ty, tb, snap=True)
         else:
-            self._hi_y_spring.set_target(ty)
-            self._hi_h_spring.set_target(th)
+            self._hi_span.set_span(ty, tb, snap=False)
 
         if snap:
             self._hi_alpha_spring.snap(1.0)
@@ -348,27 +387,34 @@ class _FloatingMenuCard(QWidget):
         dt = clamp(raw_dt, 0.001, 0.05)
         self._last_anim_tick = now
 
+        armed_active = False
+        if self._armed_key is not None:
+            if time.monotonic() >= self._armed_until:
+                self._clear_armed()
+            else:
+                armed_active = True
+
         if self._closing:
             self._close_elapsed += dt
             if self._close_elapsed >= self.CLOSE_DURATION:
                 self._closing = False
+                self._clear_armed()
                 self._anim_timer.stop()
                 self.hide()
                 return
         else:
             self._open_spring.step(dt)
 
-        self._hi_y_spring.step(dt)
-        self._hi_h_spring.step(dt)
+        self._hi_span.step(dt)
         self._hi_alpha_spring.step(dt)
 
         self.update()
 
         settled = (
             not self._closing
+            and not armed_active
             and self._open_spring.is_settled()
-            and self._hi_y_spring.is_settled()
-            and self._hi_h_spring.is_settled()
+            and self._hi_span.is_settled()
             and self._hi_alpha_spring.is_settled()
         )
         if settled:
@@ -484,6 +530,7 @@ class _FloatingMenuCard(QWidget):
         self._ensure_anim_running()
 
     def play_close(self, animate: bool = True) -> None:
+        self._clear_armed()
         if not animate:
             self._closing = False
             self._anim_timer.stop()
@@ -496,13 +543,16 @@ class _FloatingMenuCard(QWidget):
         self._close_elapsed = 0.0
         self._ensure_anim_running()
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
-        idx = self._row_index_at(event.position())
+    def _handle_pointer_row(self, idx: int, global_pt: QPoint) -> None:
         if idx != self._hovered_idx:
             self._hovered_idx = idx
             self._sync_highlight_target(snap=False)
             self._on_hover_changed(idx)
             self.update()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        idx = self._row_index_at(event.position())
+        self._handle_pointer_row(idx, event.globalPosition().toPoint())
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
@@ -569,21 +619,25 @@ class _FloatingMenuCard(QWidget):
         painter.setBrush(QColor(255, 255, 255, 246))
         painter.drawRoundedRect(card, self.CARD_RADIUS, self.CARD_RADIUS)
 
-        # Silky damped-spring highlight pill + vertical red bar sliding smoothly across rows
+        # Silky worm-stretch highlight tracking pill + vertical red bar sliding smoothly across rows
         hi_a = clamp(self._hi_alpha_spring.value, 0.0, 1.0)
-        hi_y = self._hi_y_spring.value
-        hi_h = max(16.0, self._hi_h_spring.value)
+        hi_s, hi_e = self._hi_span.span
+        hi_top = min(hi_s, hi_e)
+        hi_bot = max(hi_s, hi_e)
+        hi_h = max(18.0, hi_bot - hi_top)
         if hi_a > 0.02:
-            hi_rect = QRectF(card.left() + 6.0, hi_y + 1.5, card.width() - 12.0, hi_h - 3.0)
+            hi_rect = QRectF(card.left() + 6.0, hi_top + 1.5, card.width() - 12.0, hi_h - 3.0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 234, 237, int(242 * hi_a)))
             painter.drawRoundedRect(hi_rect, 8.0, 8.0)
 
-            bar_rect = QRectF(card.left() + 9.0, hi_rect.center().y() - 9.0, 3.0, 18.0)
+            bar_h = clamp(hi_h * 0.54, 16.0, 26.0)
+            bar_rect = QRectF(card.left() + 9.0, hi_rect.center().y() - bar_h * 0.5, 3.0, bar_h)
             painter.setBrush(QColor(232, 68, 84, int(255 * hi_a)))
             painter.drawRoundedRect(bar_rect, 1.5, 1.5)
 
         left_content_x = card.left() + (42.0 if self._has_icons else 18.0)
+        now_mono = time.monotonic()
 
         for row in self._rows:
             entry = row.entry
@@ -605,16 +659,37 @@ class _FloatingMenuCard(QWidget):
                 )
                 continue
 
-            overlap = clamp(1.0 - abs(hi_y - r.top()) / max(1.0, r.height() * 0.85), 0.0, 1.0) * hi_a
-            is_hot = overlap >= 0.45
+            is_row_armed = entry.guarded and self._is_armed(entry.key, now_mono)
+            if is_row_armed:
+                rem = clamp((self._armed_until - now_mono) / self.GUARD_ARM_DURATION, 0.0, 1.0)
+                arm_rect = QRectF(card.left() + 6.0, r.top() + 1.5, card.width() - 12.0, r.height() - 3.0)
+                painter.setPen(QPen(QColor(240, 100, 114, 190), 1.0))
+                painter.setBrush(QColor(255, 224, 228, 244))
+                painter.drawRoundedRect(arm_rect, 8.0, 8.0)
 
-            fg_cold = QColor(185, 48, 62) if entry.danger else QColor(30, 41, 59)
-            fg_hot = QColor(200, 30, 50) if entry.danger else QColor(220, 48, 66)
-            base_fg = lerp_color(fg_cold, fg_hot, overlap)
+                prog_w = max(0.0, (arm_rect.width() - 12.0) * rem)
+                if prog_w > 1.0:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(232, 68, 84, 225))
+                    painter.drawRoundedRect(
+                        QRectF(arm_rect.left() + 6.0, arm_rect.bottom() - 3.2, prog_w, 2.2),
+                        1.1,
+                        1.1,
+                    )
 
-            ic_cold = QColor(195, 58, 72) if entry.danger else QColor(71, 85, 105)
-            ic_hot = QColor(228, 62, 78)
-            icon_col = lerp_color(ic_cold, ic_hot, overlap)
+            overlap = clamp(1.0 - abs(hi_top - r.top()) / max(1.0, r.height() * 0.85), 0.0, 1.0) * hi_a
+
+            if is_row_armed:
+                base_fg = QColor(200, 30, 50)
+                icon_col = QColor(220, 42, 62)
+            else:
+                fg_cold = QColor(185, 48, 62) if entry.danger else QColor(30, 41, 59)
+                fg_hot = QColor(200, 30, 50) if entry.danger else QColor(220, 48, 66)
+                base_fg = lerp_color(fg_cold, fg_hot, overlap)
+
+                ic_cold = QColor(195, 58, 72) if entry.danger else QColor(71, 85, 105)
+                ic_hot = QColor(228, 62, 78)
+                icon_col = lerp_color(ic_cold, ic_hot, overlap)
 
             icon_name = entry.resolved_icon()
             if icon_name:
@@ -625,21 +700,26 @@ class _FloatingMenuCard(QWidget):
             painter.setFont(self._label_font)
             painter.setPen(base_fg)
             val_str = entry.value_getter() if entry.value_getter is not None else ""
-            if entry.kind == "submenu":
-                right_reserve = (
-                    QFontMetrics(self._value_font).horizontalAdvance(val_str) + 32.0 if val_str else 28.0
-                )
-            elif entry.kind in ("radio", "toggle"):
-                right_reserve = 32.0
-            elif val_str:
-                right_reserve = QFontMetrics(self._value_font).horizontalAdvance(val_str) + 24.0
-            else:
+            if is_row_armed:
+                display_label = entry.guard_label or "再次点击确认"
                 right_reserve = 16.0
+            else:
+                display_label = entry.resolved_label()
+                if entry.kind == "submenu":
+                    right_reserve = (
+                        QFontMetrics(self._value_font).horizontalAdvance(val_str) + 32.0 if val_str else 28.0
+                    )
+                elif entry.kind in ("radio", "toggle"):
+                    right_reserve = 32.0
+                elif val_str:
+                    right_reserve = QFontMetrics(self._value_font).horizontalAdvance(val_str) + 24.0
+                else:
+                    right_reserve = 16.0
             label_rect = QRectF(left_content_x, r.top(), max(20.0, r.right() - right_reserve - left_content_x), r.height())
             painter.drawText(
                 label_rect,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                entry.resolved_label(),
+                display_label,
             )
 
             # Right side: value + chevron OR checkmark
@@ -712,6 +792,8 @@ class ModernSubMenu(_FloatingMenuCard):
         if row_idx < 0 or row_idx >= len(self._rows):
             return
         entry = self._rows[row_idx].entry
+        if self._check_guarded_click(entry):
+            return
         if entry.on_trigger is not None:
             entry.on_trigger()
         self.update()
@@ -732,6 +814,8 @@ class ModernTrayMenu(_FloatingMenuCard):
         saver: DebouncedConfigSaver,
         on_quit: Callable[[], None],
         pomodoro_widget: object | None = None,
+        on_open_snooze: Callable[[], None] | None = None,
+        on_open_hotkeys: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         self.cfg = cfg
@@ -739,6 +823,8 @@ class ModernTrayMenu(_FloatingMenuCard):
         self.saver = saver
         self.on_quit = on_quit
         self.pomodoro_widget = pomodoro_widget
+        self.on_open_snooze = on_open_snooze
+        self.on_open_hotkeys = on_open_hotkeys
 
         entries = self._build_entries()
         super().__init__(entries=entries, min_width=232, accept_focus=True, parent=parent)
@@ -760,6 +846,12 @@ class ModernTrayMenu(_FloatingMenuCard):
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setInterval(28)
         self._dismiss_timer.timeout.connect(self._poll_click_outside)
+        self._safe_tri = SafeTriangleGuard(max_samples=6)
+        self._deferred_hover_idx: int = -1
+        self._safe_tri_timer = QTimer(self)
+        self._safe_tri_timer.setSingleShot(True)
+        self._safe_tri_timer.setInterval(310)
+        self._safe_tri_timer.timeout.connect(self._commit_deferred_hover)
         self._opened_at: float = 0.0
         self._wait_button_release: bool = False
         self._prev_buttons_down: bool = False
@@ -894,6 +986,32 @@ class ModernTrayMenu(_FloatingMenuCard):
                 ),
                 close_on_click=False,
             ),
+            MenuEntry(
+                key="decor_sleigh",
+                label="整点驯鹿雪橇",
+                kind="toggle",
+                checked_getter=lambda: cfg.sleigh_easter_egg_enabled,
+                on_trigger=lambda: self._mutate(
+                    lambda: (
+                        setattr(cfg, "sleigh_easter_egg_enabled", not cfg.sleigh_easter_egg_enabled),
+                        ov.set_show_sleigh(cfg.sleigh_easter_egg_enabled),
+                    )
+                ),
+                close_on_click=False,
+            ),
+            MenuEntry(
+                key="decor_frost",
+                label="闲置边角霜花",
+                kind="toggle",
+                checked_getter=lambda: cfg.corner_frost_enabled,
+                on_trigger=lambda: self._mutate(
+                    lambda: (
+                        setattr(cfg, "corner_frost_enabled", not cfg.corner_frost_enabled),
+                        ov.set_show_corner_frost(cfg.corner_frost_enabled),
+                    )
+                ),
+                close_on_click=False,
+            ),
             MenuEntry(key="sep_size", kind="separator"),
             MenuEntry(key="hdr_size", label="圣诞树大小", kind="section_header"),
             MenuEntry(
@@ -998,6 +1116,11 @@ class ModernTrayMenu(_FloatingMenuCard):
             cnt = len(ov.interaction.gift_manager.gifts)
             return f"{cnt}" if cnt > 0 else ""
 
+        def _trigger_open_tab(tab_key: str) -> None:
+            cfg.show_pomodoro_widget = True
+            self.saver.schedule()
+            ov.open_pomodoro_widget(tab_key=tab_key)
+
         interact_children = [
             MenuEntry(
                 key="interact_show_pomo",
@@ -1027,6 +1150,26 @@ class ModernTrayMenu(_FloatingMenuCard):
                 on_trigger=ov.toggle_pomodoro,
                 close_on_click=True,
             ),
+            MenuEntry(
+                key="interact_soundscape",
+                label="环境白噪音混音",
+                kind="action",
+                value_getter=lambda: (
+                    "3轨"
+                    if any(v > 0.01 for v in (cfg.ambient_fireplace, cfg.ambient_wind, cfg.ambient_musicbox))
+                    else "静音"
+                ),
+                on_trigger=lambda: _trigger_open_tab("sound"),
+                close_on_click=True,
+            ),
+            MenuEntry(
+                key="interact_journal",
+                label="冬日手账与回忆",
+                kind="action",
+                value_getter=lambda: f"{cfg.focus_sessions_completed}次" if cfg.focus_sessions_completed > 0 else "",
+                on_trigger=lambda: _trigger_open_tab("journal"),
+                close_on_click=True,
+            ),
             MenuEntry(key="sep_interact", kind="separator"),
             MenuEntry(
                 key="interact_snowman",
@@ -1043,9 +1186,18 @@ class ModernTrayMenu(_FloatingMenuCard):
                 close_on_click=True,
             ),
             MenuEntry(
+                key="interact_fly_sleigh",
+                label="立即放飞驯鹿雪橇",
+                kind="action",
+                on_trigger=ov.trigger_sleigh_flyby,
+                close_on_click=True,
+            ),
+            MenuEntry(
                 key="interact_clear",
                 label="清除全部积雪",
                 kind="action",
+                guarded=True,
+                guard_label="再点确认清除积雪",
                 on_trigger=ov.clear_all_snow,
                 close_on_click=True,
             ),
@@ -1053,6 +1205,8 @@ class ModernTrayMenu(_FloatingMenuCard):
                 key="interact_clear_gifts",
                 label="一键清理礼盒",
                 kind="action",
+                guarded=True,
+                guard_label="再点确认清理礼盒",
                 value_getter=_gift_clear_val,
                 on_trigger=ov.clear_all_gifts,
                 close_on_click=True,
@@ -1126,6 +1280,19 @@ class ModernTrayMenu(_FloatingMenuCard):
                 close_on_click=False,
             ),
             MenuEntry(
+                key="set_daylight_auto",
+                label="昼夜自然光效",
+                kind="toggle",
+                checked_getter=lambda: cfg.day_night_auto,
+                on_trigger=lambda: self._mutate(
+                    lambda: (
+                        setattr(cfg, "day_night_auto", not cfg.day_night_auto),
+                        ov.set_daylight_auto(cfg.day_night_auto),
+                    )
+                ),
+                close_on_click=False,
+            ),
+            MenuEntry(
                 key="set_debug",
                 label="调试窗口红线",
                 kind="toggle",
@@ -1137,6 +1304,14 @@ class ModernTrayMenu(_FloatingMenuCard):
                     )
                 ),
                 close_on_click=False,
+            ),
+            MenuEntry(
+                key="set_hotkeys",
+                label="自定义快捷键...",
+                kind="action",
+                value_getter=lambda: cfg.hotkey_snowman,
+                on_trigger=lambda: self.on_open_hotkeys() if self.on_open_hotkeys is not None else None,
+                close_on_click=True,
             ),
             MenuEntry(key="sep_power", kind="separator"),
             MenuEntry(key="hdr_power", label="电源策略", kind="section_header"),
@@ -1194,10 +1369,29 @@ class ModernTrayMenu(_FloatingMenuCard):
                     cfg.show_snowman,
                     cfg.show_window_icicles,
                     cfg.show_pomodoro_widget,
+                    cfg.sleigh_easter_egg_enabled,
+                    cfg.corner_frost_enabled,
                 )
                 if flag
             )
-            return f"{active}/6"
+            return f"{active}/8"
+
+        def _snooze_label() -> str:
+            if hasattr(ov, "is_snoozed") and ov.is_snoozed():
+                mins = max(1, int(round(ov.snooze_remaining_seconds() / 60.0)))
+                return f"恢复下雪（余 {mins} 分钟）"
+            return "稍后恢复免打扰..."
+
+        def _snooze_value() -> str:
+            if hasattr(ov, "is_snoozed") and ov.is_snoozed():
+                return "立即恢复"
+            return ""
+
+        def _trigger_snooze() -> None:
+            if hasattr(ov, "is_snoozed") and ov.is_snoozed():
+                ov.cancel_snooze()
+            elif self.on_open_snooze is not None:
+                self.on_open_snooze()
 
         return [
             MenuEntry(
@@ -1213,6 +1407,15 @@ class ModernTrayMenu(_FloatingMenuCard):
                     ),
                     close_menu=True,
                 ),
+                close_on_click=True,
+            ),
+            MenuEntry(
+                key="snooze_picker",
+                kind="action",
+                icon="snooze",
+                label_getter=_snooze_label,
+                value_getter=_snooze_value,
+                on_trigger=_trigger_snooze,
                 close_on_click=True,
             ),
             MenuEntry(key="sep_top", kind="separator"),
@@ -1303,6 +1506,10 @@ class ModernTrayMenu(_FloatingMenuCard):
 
         self._opened_at = time.monotonic()
         self._has_hovered_any = False
+        self._deferred_hover_idx = -1
+        self._safe_tri_timer.stop()
+        self._safe_tri.reset()
+        self._clear_armed()
         down_now = bool((_USER32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_USER32.GetAsyncKeyState(VK_RBUTTON) & 0x8000))
         self._wait_button_release = down_now
         self._prev_buttons_down = down_now
@@ -1317,6 +1524,9 @@ class ModernTrayMenu(_FloatingMenuCard):
         self._submenu_open_timer.stop()
         self._pending_submenu_row = None
         self._submenu_close_timer.stop()
+        self._safe_tri_timer.stop()
+        self._deferred_hover_idx = -1
+        self._safe_tri.reset()
         self._active_submenu_key = None
         self._highlighted_key = None
         if self._submenu.isVisible():
@@ -1433,6 +1643,8 @@ class ModernTrayMenu(_FloatingMenuCard):
         if entry.kind == "submenu":
             self._open_submenu_for_row(row_idx, animate=True)
             return
+        if self._check_guarded_click(entry):
+            return
         if entry.on_trigger is not None:
             entry.on_trigger()
         if entry.close_on_click:
@@ -1440,9 +1652,70 @@ class ModernTrayMenu(_FloatingMenuCard):
         else:
             self.rebuild_layout()
 
+    def _should_hold_for_safe_triangle(self, idx: int, cur: QPoint, now: float) -> bool:
+        if not (self._submenu.isVisible() and not self._submenu._closing):
+            return False
+        if self._active_submenu_key is None:
+            return False
+        active_idx = -1
+        for row in self._rows:
+            if row.entry.key == self._active_submenu_key:
+                active_idx = row.index
+                break
+        if idx == active_idx:
+            return False
+        sub_g = self._submenu.visible_card_global_rect()
+        return self._safe_tri.should_hold(
+            float(cur.x()),
+            float(cur.y()),
+            float(sub_g.left()),
+            float(sub_g.top()),
+            float(sub_g.right()),
+            float(sub_g.bottom()),
+            now,
+            max_hold=0.30,
+        )
+
+    def _commit_deferred_hover(self) -> None:
+        self._safe_tri_timer.stop()
+        if not self.isVisible() or self._closing:
+            self._deferred_hover_idx = -1
+            return
+        cur = QCursor.pos()
+        if self._submenu.isVisible() and self._submenu.visible_card_global_rect().contains(cur):
+            self._deferred_hover_idx = -1
+            return
+        target_idx = self._deferred_hover_idx
+        self._deferred_hover_idx = -1
+        if self.visible_card_global_rect().contains(cur):
+            fresh_idx = self._row_index_at(QPointF(self.mapFromGlobal(cur)))
+            if fresh_idx >= 0:
+                target_idx = fresh_idx
+        if target_idx >= 0 and target_idx != self._hovered_idx:
+            self._hovered_idx = target_idx
+            self._sync_highlight_target(snap=False)
+            self._on_hover_changed(target_idx)
+            self.update()
+
+    def _handle_pointer_row(self, idx: int, global_pt: QPoint) -> None:
+        now = time.monotonic()
+        self._safe_tri.record(float(global_pt.x()), float(global_pt.y()), now)
+        if self._should_hold_for_safe_triangle(idx, global_pt, now):
+            self._deferred_hover_idx = idx
+            if not self._safe_tri_timer.isActive():
+                self._safe_tri_timer.start()
+            self._submenu_close_timer.stop()
+            return
+        self._deferred_hover_idx = -1
+        self._safe_tri_timer.stop()
+        super()._handle_pointer_row(idx, global_pt)
+
     def _sync_hover_from_cursor(self, cur: QPoint) -> None:
         if self._closing:
             return
+        now = time.monotonic()
+        self._safe_tri.record(float(cur.x()), float(cur.y()), now)
+
         in_root_card = self.visible_card_global_rect().contains(cur)
         in_sub_card = (
             self._submenu.isVisible()
@@ -1454,6 +1727,14 @@ class ModernTrayMenu(_FloatingMenuCard):
             self._has_hovered_any = True
             local_pt = QPointF(self.mapFromGlobal(cur))
             idx = self._row_index_at(local_pt)
+            if self._should_hold_for_safe_triangle(idx, cur, now):
+                self._deferred_hover_idx = idx
+                if not self._safe_tri_timer.isActive():
+                    self._safe_tri_timer.start()
+                self._submenu_close_timer.stop()
+                return
+            self._deferred_hover_idx = -1
+            self._safe_tri_timer.stop()
             if idx != self._hovered_idx:
                 self._hovered_idx = idx
                 self._sync_highlight_target(snap=False)
@@ -1467,6 +1748,9 @@ class ModernTrayMenu(_FloatingMenuCard):
 
         if in_sub_card:
             self._has_hovered_any = True
+            self._deferred_hover_idx = -1
+            self._safe_tri_timer.stop()
+            self._safe_tri.reset()
             if self._hovered_idx != -1:
                 self._hovered_idx = -1
                 self._sync_highlight_target(snap=False)
@@ -1483,6 +1767,8 @@ class ModernTrayMenu(_FloatingMenuCard):
         if not self._has_hovered_any:
             return
 
+        self._deferred_hover_idx = -1
+        self._safe_tri_timer.stop()
         if self._hovered_idx != -1:
             self._hovered_idx = -1
             self._sync_highlight_target(snap=False)
@@ -1524,14 +1810,85 @@ class ModernTrayMenu(_FloatingMenuCard):
         if not in_root and not in_sub:
             self.close_all()
 
+    @staticmethod
+    def _step_card_selection(card: _FloatingMenuCard, delta: int) -> None:
+        valid = [row.index for row in card._rows if row.entry.is_interactive()]
+        if not valid:
+            return
+        if card._hovered_idx in valid:
+            pos = valid.index(card._hovered_idx)
+            nxt = valid[(pos + delta) % len(valid)]
+        else:
+            nxt = valid[0] if delta > 0 else valid[-1]
+        card._hovered_idx = nxt
+        card._sync_highlight_target(snap=False)
+        card.update()
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
-        if event.key() == Qt.Key.Key_Escape:
-            self.close_all()
+        key = event.key()
+        sub_active = self._submenu.isVisible() and not self._submenu._closing
+        active_card: _FloatingMenuCard = self._submenu if sub_active else self
+
+        if key == Qt.Key.Key_Up:
+            self._step_card_selection(active_card, -1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Down:
+            self._step_card_selection(active_card, 1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Right and not sub_active and self._hovered_idx >= 0:
+            row = self._rows[self._hovered_idx]
+            if row.entry.kind == "submenu":
+                self._open_submenu_for_row(self._hovered_idx, animate=True)
+                self._step_card_selection(self._submenu, 1)
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if sub_active:
+                if self._submenu._hovered_idx >= 0:
+                    self._submenu._activate_row(self._submenu._hovered_idx)
+            elif self._hovered_idx >= 0:
+                was_sub = self._rows[self._hovered_idx].entry.kind == "submenu"
+                self._activate_row(self._hovered_idx)
+                if was_sub and self._submenu.isVisible():
+                    self._step_card_selection(self._submenu, 1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Left and sub_active:
+            parent_key = self._active_submenu_key
+            self.close_submenu(animate=True)
+            if parent_key is not None:
+                for row in self._rows:
+                    if row.entry.key == parent_key:
+                        self._hovered_idx = row.index
+                        self._sync_highlight_target(snap=False)
+                        break
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape:
+            if sub_active:
+                parent_key = self._active_submenu_key
+                self.close_submenu(animate=True)
+                if parent_key is not None:
+                    for row in self._rows:
+                        if row.entry.key == parent_key:
+                            self._hovered_idx = row.index
+                            self._sync_highlight_target(snap=False)
+                            break
+            else:
+                self.close_all()
             event.accept()
             return
         super().keyPressEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
+        if self._submenu.isVisible() and self._deferred_hover_idx < 0:
+            cur = QCursor.pos()
+            if self._should_hold_for_safe_triangle(-1, cur, time.monotonic()):
+                self._submenu_close_timer.start()
+                QWidget.leaveEvent(self, event)
+                return
         self._hovered_idx = -1
         self._sync_highlight_target(snap=False)
         if self._submenu.isVisible():
@@ -1542,6 +1899,10 @@ class ModernTrayMenu(_FloatingMenuCard):
     def hideEvent(self, event) -> None:  # type: ignore[override]
         self._dismiss_timer.stop()
         self._submenu_open_timer.stop()
+        self._safe_tri_timer.stop()
+        self._deferred_hover_idx = -1
+        self._safe_tri.reset()
+        self._clear_armed()
         self._pending_submenu_row = None
         self.close_submenu(animate=False)
         super().hideEvent(event)
@@ -1563,9 +1924,11 @@ class ModernTrayMenu(_FloatingMenuCard):
             "root_inside_available": root_inside,
             "submenu_inside_available": sub_inside,
             "fully_inside_available_screen": bool(root_inside and sub_inside),
-            "highlight_y": round(self._hi_y_spring.value, 2),
+            "highlight_y": round(self._hi_span.span[0], 2),
             "open_progress": round(self._open_spring.value, 3),
             "closing": self._closing,
+            "armed_key": self._armed_key,
+            "submenu_armed_key": self._submenu._armed_key,
         }
 
 

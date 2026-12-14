@@ -18,8 +18,16 @@ from PyQt6.QtGui import QColor, QCursor, QGuiApplication, QIcon, QImage, QPainte
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 
 from src.config import CONFIG_PATH, DebouncedConfigSaver, load_config
-from src.overlay import DesktopOverlay, GlobalHotkeyFilter, HOTKEY_ID_DEBUG, HOTKEY_ID_SNOWMAN
+from src.hotkey_dialog import HotkeyRecorderDialog
+from src.overlay import (
+    DesktopOverlay,
+    GlobalHotkeyFilter,
+    HOTKEY_ID_DEBUG,
+    HOTKEY_ID_POMODORO,
+    HOTKEY_ID_SNOWMAN,
+)
 from src.pomodoro_widget import PomodoroWidget
+from src.snooze_widget import SnoozePickerPopup
 from src.tray_menu import ModernTrayMenu
 
 
@@ -95,6 +103,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--gift-interval-seconds", type=float, default=None, help="Override companion gift drop interval (s).")
     parser.add_argument("--start-pomodoro", action="store_true", help="Start Pomodoro timer immediately on launch.")
     parser.add_argument("--expand-pomodoro", action="store_true", help="Expand the Pomodoro widget card on launch.")
+    parser.add_argument("--fly-sleigh", action="store_true", help="Trigger an immediate reindeer sleigh flyby on launch.")
+    parser.add_argument("--open-soundscape", action="store_true", help="Open Pomodoro card on the White Noise Mixer tab.")
+    parser.add_argument("--open-journal", action="store_true", help="Open Pomodoro card on the Winter Journal tab.")
+    parser.add_argument("--open-snooze", action="store_true", help="Open the DawnUI 07·36 Snooze Picker popup.")
+    parser.add_argument("--open-hotkeys", action="store_true", help="Open the DawnUI 07·16 Hotkey Recorder dialog.")
     parser.add_argument("--simulate-battery", action="store_true", help="Simulate unplugged battery power state.")
     parser.add_argument("--simulate-ac", action="store_true", help="Simulate plugged-in AC power state.")
     parser.add_argument("--open-menu", action="store_true", help="Open the custom rounded tray menu after launch.")
@@ -137,13 +150,57 @@ def main(argv: list[str] | None = None) -> int:
         config=cfg,
     )
 
+    def _on_ambient_changed(track: str, vol: float) -> None:
+        if track == "__auto__":
+            auto_val = float(vol) >= 0.5
+            cfg.ambient_auto_with_focus = auto_val
+            overlay.soundscape.set_auto_with_focus(auto_val)
+        elif track in ("fireplace", "wind", "musicbox"):
+            val = round(max(0.0, min(1.0, float(vol))), 4)
+            setattr(cfg, f"ambient_{track}", val)
+            overlay.soundscape.set_track_volume(track, val)
+        saver.schedule()
+        tray_menu.refresh_display()
+
+    def _on_ambient_preview(active: bool) -> None:
+        overlay.soundscape.set_preview_active(active)
+
+    def _on_self_note_saved(txt: str) -> None:
+        cleaned = str(txt).strip()[:40]
+        cfg.next_self_note = cleaned
+        overlay.interaction.gift_manager.set_next_self_note(cleaned)
+        saver.schedule()
+
     pomodoro_widget = PomodoroWidget(
         timer=overlay.interaction.pomodoro,
         cfg=cfg,
         on_toggle_focus=overlay.toggle_pomodoro,
         on_reset_focus=overlay.reset_pomodoro,
+        on_ambient_changed=_on_ambient_changed,
+        on_ambient_preview_toggled=_on_ambient_preview,
+        on_replay_note=overlay.replay_gift_note,
+        on_self_note_saved=_on_self_note_saved,
     )
     overlay.set_pomodoro_widget(pomodoro_widget)
+
+    snooze_picker = SnoozePickerPopup()
+    hotkey_dialog = HotkeyRecorderDialog(cfg=cfg)
+
+    def _screen_bottom_anchor() -> QPoint:
+        cursor_pt = QCursor.pos()
+        screen = QGuiApplication.screenAt(cursor_pt) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            return QPoint(avail.right() - 150, avail.bottom() - 8)
+        return cursor_pt
+
+    def _open_snooze_picker() -> None:
+        hotkey_dialog.close_dialog(animate=False)
+        snooze_picker.popup_at(_screen_bottom_anchor(), animate=True)
+
+    def _open_hotkey_dialog() -> None:
+        snooze_picker.close_popup(animate=False)
+        hotkey_dialog.popup_at(_screen_bottom_anchor(), animate=True)
 
     tray_menu = ModernTrayMenu(
         cfg=cfg,
@@ -151,8 +208,12 @@ def main(argv: list[str] | None = None) -> int:
         saver=saver,
         on_quit=app.quit,
         pomodoro_widget=pomodoro_widget,
+        on_open_snooze=_open_snooze_picker,
+        on_open_hotkeys=_open_hotkey_dialog,
     )
-    overlay.set_menu_open_checker(tray_menu.is_any_visible)
+    overlay.set_menu_open_checker(
+        lambda: tray_menu.is_any_visible() or snooze_picker.isVisible() or hotkey_dialog.isVisible()
+    )
 
     def _on_pomo_widget_settings() -> None:
         saver.schedule()
@@ -198,6 +259,51 @@ def main(argv: list[str] | None = None) -> int:
 
     def _on_pomodoro_changed() -> None:
         tray_menu.refresh_display()
+        saver.schedule()
+
+    def _on_note_opened(_text: str) -> None:
+        cfg.opened_note_history = list(overlay.interaction.gift_manager.opened_note_history)
+        pomodoro_widget.refresh_journal()
+        saver.schedule()
+
+    def _on_self_note_consumed() -> None:
+        cfg.next_self_note = ""
+        pomodoro_widget.refresh_journal()
+        saver.schedule()
+
+    def _on_snooze_requested(secs: float) -> None:
+        overlay.start_snooze(float(secs))
+        tray_menu.refresh_display()
+
+    def _format_tooltip() -> str:
+        return (
+            f"Christmas Desktop (点击打开菜单 | {cfg.hotkey_snowman} 堆雪人 | "
+            f"{cfg.hotkey_debug} 调试线 | {cfg.hotkey_pomodoro} 番茄钟)"
+        )
+
+    def _on_hotkeys_changed(bindings: dict[str, str]) -> None:
+        if "hotkey_snowman" in bindings:
+            cfg.hotkey_snowman = str(bindings["hotkey_snowman"])
+        if "hotkey_debug" in bindings:
+            cfg.hotkey_debug = str(bindings["hotkey_debug"])
+        if "hotkey_pomodoro" in bindings:
+            cfg.hotkey_pomodoro = str(bindings["hotkey_pomodoro"])
+        overlay.rebind_hotkeys(
+            {
+                HOTKEY_ID_SNOWMAN: cfg.hotkey_snowman,
+                HOTKEY_ID_DEBUG: cfg.hotkey_debug,
+                HOTKEY_ID_POMODORO: cfg.hotkey_pomodoro,
+            }
+        )
+        tray.setToolTip(_format_tooltip())
+        tray_menu.refresh_display()
+        saver.schedule()
+
+    def _toggle_pomodoro_hotkey() -> None:
+        cfg.show_pomodoro_widget = not cfg.show_pomodoro_widget
+        overlay.set_show_pomodoro_widget(cfg.show_pomodoro_widget)
+        saver.schedule()
+        tray_menu.refresh_display()
 
     overlay.debug_mode_changed.connect(_on_debug_changed)
     overlay.tree_custom_x_changed.connect(_on_tree_moved)
@@ -205,17 +311,23 @@ def main(argv: list[str] | None = None) -> int:
     overlay.snowman_visibility_changed.connect(_on_snowman_vis_changed)
     overlay.gifts_changed.connect(_on_gifts_changed)
     overlay.pomodoro_changed.connect(_on_pomodoro_changed)
+    overlay.note_opened.connect(_on_note_opened)
+    overlay.self_note_consumed.connect(_on_self_note_consumed)
+    overlay.snooze_state_changed.connect(lambda _s: tray_menu.refresh_display())
+    snooze_picker.snooze_requested.connect(_on_snooze_requested)
+    hotkey_dialog.hotkeys_changed.connect(_on_hotkeys_changed)
 
     hotkey_filter = GlobalHotkeyFilter(
         {
             HOTKEY_ID_DEBUG: overlay.toggle_debug_mode,
             HOTKEY_ID_SNOWMAN: overlay.start_snowman_builder,
+            HOTKEY_ID_POMODORO: _toggle_pomodoro_hotkey,
         }
     )
     app.installNativeEventFilter(hotkey_filter)
 
     tray = QSystemTrayIcon(create_tray_icon(), parent=app)
-    tray.setToolTip("Christmas Desktop (点击打开菜单 | Ctrl+Shift+S 堆雪人 | Ctrl+Shift+D 调试线)")
+    tray.setToolTip(_format_tooltip())
     tray.setContextMenu(None)
 
     def _resolve_tray_anchor() -> QPoint:
@@ -252,6 +364,16 @@ def main(argv: list[str] | None = None) -> int:
         QTimer.singleShot(240, overlay.toggle_pomodoro)
     if args.expand_pomodoro:
         QTimer.singleShot(280, lambda: pomodoro_widget.expand(animate=False))
+    if args.fly_sleigh:
+        QTimer.singleShot(180, overlay.trigger_sleigh_flyby)
+    if args.open_soundscape:
+        QTimer.singleShot(280, lambda: overlay.open_pomodoro_widget(tab_key="sound"))
+    if args.open_journal:
+        QTimer.singleShot(280, lambda: overlay.open_pomodoro_widget(tab_key="journal"))
+    if args.open_snooze:
+        QTimer.singleShot(340, _open_snooze_picker)
+    if args.open_hotkeys:
+        QTimer.singleShot(340, _open_hotkey_dialog)
 
     if args.open_menu or args.open_submenu:
         def _open_initial_menu() -> None:
@@ -294,6 +416,9 @@ def main(argv: list[str] | None = None) -> int:
     def _cleanup() -> None:
         if status_timer is not None:
             status_timer.stop()
+        overlay.soundscape.stop_all()
+        snooze_picker.close_popup(animate=False)
+        hotkey_dialog.close_dialog(animate=False)
         tray_menu.close_all(animate=False)
         overlay._gift_menu.close_menu(animate=False)
         pomodoro_widget.hide()

@@ -31,6 +31,7 @@ from src.decorations import (
 from src.gifts import GiftManager, PomodoroTimer
 from src.snow_physics import SnowPhysicsEngine, SnowSprayParticle
 from src.ui_motion import (
+    SPRING_GENTLE,
     SPRING_POP,
     SPRING_SLIDE,
     SpringPhysics,
@@ -542,9 +543,13 @@ class InteractionController:
         paint_builtin_pomodoro: bool = True,
         collected_gifts: list[dict[str, int]] | None = None,
         gift_notes: list[str] | None = None,
+        opened_note_history: list[str] | None = None,
+        next_self_note: str = "",
         on_tree_moved: Callable[[float], None] | None = None,
         on_snowman_completed: Callable[[float], None] | None = None,
         on_gifts_changed: Callable[[], None] | None = None,
+        on_note_opened: Callable[[str], None] | None = None,
+        on_self_note_consumed: Callable[[], None] | None = None,
         on_pomodoro_changed: Callable[[], None] | None = None,
         on_pomodoro_completed: Callable[[], None] | None = None,
         trace_input: bool = False,
@@ -590,7 +595,11 @@ class InteractionController:
             self.sound,
             drop_interval_seconds=gift_drop_interval_seconds,
             notes=gift_notes,
+            opened_note_history=opened_note_history,
+            next_self_note=next_self_note,
             on_gifts_changed=on_gifts_changed,
+            on_note_opened=on_note_opened,
+            on_self_note_consumed=on_self_note_consumed,
             seed=seed,
         )
         if collected_gifts:
@@ -614,6 +623,9 @@ class InteractionController:
 
         self._screen_width: float = 1707.0
         self._taskbar_y: float = 1018.0
+        self._ghost_badge_alpha = SpringPhysics(
+            0.0, 0.0, stiffness=SPRING_GENTLE[0], damping=SPRING_GENTLE[1]
+        )
 
         # Telemetry
         self.tree_shake_count: int = 0
@@ -687,6 +699,8 @@ class InteractionController:
         self._taskbar_y = float(taskbar_y)
         self.tree.update_layout(self._screen_width, self._taskbar_y)
         self.tree.update(dt, ghost_active=self.tree_ghost_active)
+        self._ghost_badge_alpha.set_target(1.0 if (self.tree_ghost_active and self.show_tree) else 0.0)
+        self._ghost_badge_alpha.step(dt)
         if self.show_snowman and self.snowman_builder.state == SnowmanState.IDLE:
             self.snowman_builder.ensure_completed_visible(
                 self._screen_width,
@@ -896,9 +910,22 @@ class InteractionController:
             return Qt.CursorShape.PointingHandCursor
         return Qt.CursorShape.ArrowCursor
 
-    def paint(self, painter: QPainter, dpr: float = 1.0, show_taskbar_snow: bool = True) -> None:
+    def paint(
+        self,
+        painter: QPainter,
+        dpr: float = 1.0,
+        show_taskbar_snow: bool = True,
+        glow_mult: float = 1.0,
+        warm_mult: float = 1.0,
+    ) -> None:
         if self.show_tree:
-            self.tree.paint(painter, dpr=dpr, show_snow_mound=show_taskbar_snow)
+            self.tree.paint(
+                painter,
+                dpr=dpr,
+                show_snow_mound=show_taskbar_snow,
+                glow_mult=glow_mult,
+                warm_mult=warm_mult,
+            )
             self.gift_manager.paint(
                 painter,
                 self.tree.center_x,
@@ -925,6 +952,57 @@ class InteractionController:
             pomo_cx = self.tree.center_x if self.show_tree else (self._screen_width - 110.0)
             pomo_top = t_top if self.show_tree else (self._taskbar_y - 24.0)
             self.pomodoro.paint(painter, pomo_cx, pomo_top, self._screen_width)
+
+        badge_a = clamp(self._ghost_badge_alpha.value, 0.0, 1.0)
+        if badge_a > 0.02 and self.show_tree:
+            _, t_top, _, _ = self.tree.bounding_rect()
+            self._paint_shortcut_reveal_badge(painter, self.tree.center_x, t_top, badge_a)
+
+    @staticmethod
+    def _paint_shortcut_reveal_badge(painter: QPainter, cx: float, tree_top: float, alpha: float) -> None:
+        """Render DawnUI-inspired keycap shortcut badge above tree when Alt-ghosting."""
+        a = clamp(alpha, 0.0, 1.0)
+        if a <= 0.02:
+            return
+        kfont = QFont("Microsoft YaHei UI", 8)
+        kfont.setBold(True)
+        lfont = QFont("Microsoft YaHei UI", 8)
+        lfont.setWeight(QFont.Weight.Medium)
+        fm_l = QFontMetrics(lfont)
+
+        key_txt = "Alt"
+        desc_txt = "穿透树后图标"
+        key_w = 26.0
+        desc_w = float(fm_l.horizontalAdvance(desc_txt))
+        pill_w = 10.0 + key_w + 6.0 + desc_w + 10.0
+        pill_h = 24.0
+        px = max(8.0, cx - pill_w * 0.5)
+        py = max(12.0, tree_top - 34.0 - (1.0 - a) * 5.0)
+        pill_r = QRectF(px, py, pill_w, pill_h)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(255, 240, 206, int(92 * a)), 1.0))
+        painter.setBrush(QColor(18, 25, 36, int(234 * a)))
+        painter.drawRoundedRect(pill_r, 8.0, 8.0)
+
+        cap_r = QRectF(pill_r.left() + 8.0, pill_r.top() + 3.5, key_w, 17.0)
+        painter.setPen(QPen(QColor(255, 232, 185, int(130 * a)), 0.9))
+        painter.setBrush(QColor(255, 255, 255, int(34 * a)))
+        painter.drawRoundedRect(cap_r, 4.5, 4.5)
+
+        painter.setFont(kfont)
+        painter.setPen(QColor(255, 238, 198, int(250 * a)))
+        painter.drawText(cap_r, Qt.AlignmentFlag.AlignCenter, key_txt)
+
+        painter.setFont(lfont)
+        painter.setPen(QColor(240, 244, 250, int(245 * a)))
+        painter.drawText(
+            QRectF(cap_r.right() + 6.0, pill_r.top(), desc_w + 4.0, pill_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            desc_txt,
+        )
+        painter.restore()
 
     def get_stats(self) -> dict[str, object]:
         opaque_pt, trans_corner = self.tree.get_probe_points()

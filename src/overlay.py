@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -17,6 +18,7 @@ from PyQt6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QLineF, QProp
 from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import QWidget
 
+from src.atmosphere import CornerFrostEffect, DaylightAtmosphere, ReindeerSleighController
 from src.config import AppConfig, POWER_MODE_OPTIONS
 from src.decorations import FairyLightString, TaskbarIcicleDecoration
 from src.interaction import InteractionController, SnowmanState
@@ -27,18 +29,93 @@ from src.snow_physics import (
     SurfaceInput,
     TASKBAR_SURFACE_ID,
 )
+from src.soundscape import AmbientSoundscapeMixer
 from src.system_monitor import get_system_power_status, is_fullscreen_app_active
 from src.tray_menu import GiftContextMenu
+from src.ui_motion import SpringPhysics, clamp
 from src.window_tracker import VisibleEdgeSegment, WindowTracker, is_window_vanished
 
 WM_HOTKEY = 0x0312
 HOTKEY_ID_DEBUG = 1
 HOTKEY_ID_SNOWMAN = 2
+HOTKEY_ID_POMODORO = 3
+MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 VK_D = 0x44
 VK_S = 0x53
+VK_P = 0x50
+
+_HOTKEY_VK_MAP: dict[str, int] = {
+    "SPACE": 0x20,
+    "TAB": 0x09,
+    "RETURN": 0x0D,
+    "ENTER": 0x0D,
+    "UP": 0x26,
+    "DOWN": 0x28,
+    "LEFT": 0x25,
+    "RIGHT": 0x27,
+    "HOME": 0x24,
+    "END": 0x23,
+    "PGUP": 0x21,
+    "PAGEUP": 0x21,
+    "PGDOWN": 0x22,
+    "PAGEDOWN": 0x22,
+    "INS": 0x2D,
+    "INSERT": 0x2D,
+    "DEL": 0x2E,
+    "DELETE": 0x2E,
+    ";": 0xBA,
+    "=": 0xBB,
+    ",": 0xBC,
+    "-": 0xBD,
+    ".": 0xBE,
+    "/": 0xBF,
+    "`": 0xC0,
+    "[": 0xDB,
+    "\\": 0xDC,
+    "]": 0xDD,
+    "'": 0xDE,
+}
+
+
+def parse_hotkey_string(combo: str) -> tuple[int, int] | None:
+    """Parse canonical hotkey string (e.g. `Ctrl+Shift+S` or `F9`) into Win32 `(modifiers, vk)`."""
+    raw = str(combo).strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = MOD_NOREPEAT
+    for part in parts[:-1]:
+        up = part.upper()
+        if up in ("CTRL", "CONTROL"):
+            mods |= MOD_CONTROL
+        elif up == "SHIFT":
+            mods |= MOD_SHIFT
+        elif up == "ALT":
+            mods |= MOD_ALT
+        elif up in ("WIN", "META", "SUPER"):
+            mods |= MOD_WIN
+        else:
+            return None
+    key_up = parts[-1].upper()
+    is_fn = key_up.startswith("F") and key_up[1:].isdigit() and 1 <= int(key_up[1:]) <= 24
+    if mods == MOD_NOREPEAT and not is_fn:
+        return None
+    vk: int | None = None
+    if len(key_up) == 1 and ("A" <= key_up <= "Z" or "0" <= key_up <= "9"):
+        vk = ord(key_up)
+    elif is_fn:
+        vk = 0x70 + (int(key_up[1:]) - 1)
+    else:
+        vk = _HOTKEY_VK_MAP.get(key_up)
+    if vk is None:
+        return None
+    return (mods, vk)
 
 _USER32 = ctypes.windll.user32
 _USER32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
@@ -74,6 +151,9 @@ class DesktopOverlay(QWidget):
     snowman_visibility_changed = pyqtSignal(bool)
     gifts_changed = pyqtSignal()
     pomodoro_changed = pyqtSignal()
+    note_opened = pyqtSignal(str)
+    self_note_consumed = pyqtSignal()
+    snooze_state_changed = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -94,6 +174,7 @@ class DesktopOverlay(QWidget):
     ) -> None:
         super().__init__(parent)
         cfg = config or AppConfig()
+        self._cfg: AppConfig = cfg
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -117,6 +198,9 @@ class DesktopOverlay(QWidget):
         self.show_taskbar_lights: bool = cfg.show_taskbar_lights
         self.show_taskbar_snow: bool = cfg.show_taskbar_snow
         self.show_window_icicles: bool = cfg.show_window_icicles
+        self.show_sleigh: bool = cfg.sleigh_easter_egg_enabled
+        self.show_corner_frost: bool = cfg.corner_frost_enabled
+        self.daylight_auto: bool = cfg.day_night_auto
         self.mouse_sweep_enabled: bool = cfg.mouse_sweep_enabled
         self.window_snow_enabled: bool = cfg.window_snow_enabled
         self.sound_enabled: bool = cfg.sound_enabled
@@ -129,6 +213,14 @@ class DesktopOverlay(QWidget):
         self.power_save_mode: bool = (self.power_mode == "eco")
         self._hidden_for_fullscreen: bool = False
         self._fullscreen_reason: str = "none"
+        self.snooze_until_ts: float = 0.0
+        self._snooze_hid_pomodoro: bool = False
+        self._snooze_opacity = SpringPhysics(1.0, 1.0, stiffness=120.0, damping=18.0)
+        self._hotkey_bindings: dict[int, str] = {
+            HOTKEY_ID_DEBUG: cfg.hotkey_debug,
+            HOTKEY_ID_SNOWMAN: cfg.hotkey_snowman,
+            HOTKEY_ID_POMODORO: cfg.hotkey_pomodoro,
+        }
 
         eff_tree_height = cfg.tree_height if tree_height is None else int(tree_height)
         eff_tree_light = cfg.tree_light_mode if tree_light_mode is None else tree_light_mode
@@ -167,6 +259,21 @@ class DesktopOverlay(QWidget):
 
         self.fairy_lights = FairyLightString()
         self.taskbar_icicles = TaskbarIcicleDecoration()
+        self.daylight = DaylightAtmosphere(enabled=self.daylight_auto)
+        self.sleigh = ReindeerSleighController(enabled=self.show_sleigh)
+        self.corner_frost = CornerFrostEffect(enabled=self.show_corner_frost)
+        self.corner_frost.set_power_save(self.power_save_mode)
+        self.soundscape = AmbientSoundscapeMixer(
+            sfx_dir=resolved_assets / "sfx",
+            parent=self,
+            volumes={
+                "fireplace": cfg.ambient_fireplace,
+                "wind": cfg.ambient_wind,
+                "musicbox": cfg.ambient_musicbox,
+            },
+            auto_with_focus=cfg.ambient_auto_with_focus,
+            sound_enabled=self.sound_enabled,
+        )
         self._gift_menu = GiftContextMenu(parent=None)
         self._pomodoro_widget = None
         self._prev_cursor_pos: tuple[float, float] | None = None
@@ -191,10 +298,15 @@ class DesktopOverlay(QWidget):
             paint_builtin_pomodoro=True,
             collected_gifts=cfg.collected_gifts,
             gift_notes=cfg.gift_notes,
+            opened_note_history=cfg.opened_note_history,
+            next_self_note=cfg.next_self_note,
             on_tree_moved=self.tree_custom_x_changed.emit,
             on_snowman_completed=self.snowman_completed_x_changed.emit,
             on_gifts_changed=self.gifts_changed.emit,
+            on_note_opened=self.note_opened.emit,
+            on_self_note_consumed=self.self_note_consumed.emit,
             on_pomodoro_changed=self.pomodoro_changed.emit,
+            on_pomodoro_completed=self._handle_pomodoro_completed,
             trace_input=trace_input,
             parent=self,
         )
@@ -302,17 +414,34 @@ class DesktopOverlay(QWidget):
         """Attach external dynamic-island Pomodoro widget sharing the interaction timer."""
         self._pomodoro_widget = widget
         self.interaction.paint_builtin_pomodoro = (widget is None)
-        self.interaction._on_pomodoro_completed = (
-            getattr(widget, "trigger_completion_celebration", None) if widget is not None else None
-        )
+        self.interaction._on_pomodoro_completed = self._handle_pomodoro_completed
         if widget is not None and hasattr(widget, "set_power_save"):
             widget.set_power_save(self._effective_power_save)  # type: ignore[attr-defined]
 
-    def open_pomodoro_widget(self) -> None:
-        """Ensure Pomodoro widget is visible and smoothly expanded."""
+    def _handle_pomodoro_completed(self) -> None:
+        mins = max(1, int(round(self.interaction.pomodoro.duration_seconds / 60.0)))
+        self._cfg.focus_sessions_completed = int(self._cfg.focus_sessions_completed) + 1
+        self._cfg.focus_total_minutes = int(self._cfg.focus_total_minutes) + mins
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        stamps = [str(s) for s in self._cfg.daily_stamps if str(s) != today_str]
+        stamps.insert(0, today_str)
+        self._cfg.daily_stamps = stamps[:30]
+        pw = self._pomodoro_widget
+        if pw is not None:
+            if hasattr(pw, "refresh_journal"):
+                pw.refresh_journal()  # type: ignore[attr-defined]
+            if hasattr(pw, "trigger_completion_celebration"):
+                pw.trigger_completion_celebration()  # type: ignore[attr-defined]
+
+    def open_pomodoro_widget(self, tab_key: str | None = None) -> None:
+        """Ensure Pomodoro widget is visible, optionally switched to `tab_key`, and smoothly expanded."""
+        if self.is_snoozed():
+            self.cancel_snooze()
         pw = self._pomodoro_widget
         if pw is None:
             return
+        if tab_key and hasattr(pw, "switch_tab"):
+            pw.switch_tab(tab_key, animate=False)  # type: ignore[attr-defined]
         if hasattr(pw, "show_widget"):
             pw.show_widget(animate=True, expand_card=True, update_config=False)  # type: ignore[attr-defined]
         else:
@@ -326,9 +455,11 @@ class DesktopOverlay(QWidget):
         if pw is None:
             return
         if visible:
+            if self._hidden_for_fullscreen or self.is_snoozed():
+                return
             if hasattr(pw, "show_widget"):
                 pw.show_widget(animate=animate, expand_card=False, update_config=False)  # type: ignore[attr-defined]
-            elif not self._hidden_for_fullscreen:
+            else:
                 pw.setWindowOpacity(1.0)  # type: ignore[attr-defined]
                 pw.show()  # type: ignore[attr-defined]
                 if hasattr(pw, "assert_topmost"):
@@ -339,23 +470,34 @@ class DesktopOverlay(QWidget):
             else:
                 pw.hide()  # type: ignore[attr-defined]
 
-    def register_hotkeys(self) -> bool:
-        """Register Ctrl+Shift+D (debug) and Ctrl+Shift+S (snowman builder) global hotkeys."""
+    def register_hotkeys(self) -> dict[int, bool]:
+        """Register configured customizable global Win32 hotkeys."""
         hwnd = wt.HWND(int(self.winId()))
-        all_ok = True
-        for hk_id, vk, label in (
-            (HOTKEY_ID_DEBUG, VK_D, "Ctrl+Shift+D"),
-            (HOTKEY_ID_SNOWMAN, VK_S, "Ctrl+Shift+S"),
-        ):
-            if hk_id in self._registered_hotkeys:
+        results: dict[int, bool] = {}
+        for hk_id, combo in self._hotkey_bindings.items():
+            parsed = parse_hotkey_string(combo)
+            if parsed is None:
+                results[hk_id] = False
                 continue
-            ok = bool(_USER32.RegisterHotKey(hwnd, hk_id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, vk))
+            if hk_id in self._registered_hotkeys:
+                results[hk_id] = True
+                continue
+            mods, vk = parsed
+            ok = bool(_USER32.RegisterHotKey(hwnd, hk_id, mods, vk))
+            results[hk_id] = ok
             if ok:
                 self._registered_hotkeys.add(hk_id)
             else:
-                all_ok = False
-                print(f"[WARN] Could not register global hotkey {label} (may already be in use).", file=sys.stderr)
-        return all_ok
+                print(f"[WARN] Could not register global hotkey {combo} (may already be in use).", file=sys.stderr)
+        return results
+
+    def rebind_hotkeys(self, bindings: dict[int, str]) -> dict[int, bool]:
+        """Replace Win32 global hotkey bindings live."""
+        for hk_id, combo in bindings.items():
+            if isinstance(hk_id, int):
+                self._hotkey_bindings[hk_id] = str(combo)
+        self.unregister_hotkeys()
+        return self.register_hotkeys()
 
     def unregister_hotkeys(self) -> None:
         """Unregister all registered global hotkeys cleanly on exit."""
@@ -443,6 +585,75 @@ class DesktopOverlay(QWidget):
         self.interaction.set_alt_ghost_tree_enabled(self.alt_ghost_tree_enabled)
         self.update()
 
+    def set_show_sleigh(self, enabled: bool) -> None:
+        self.show_sleigh = bool(enabled)
+        self.sleigh.set_enabled(self.show_sleigh)
+        self.update()
+
+    def trigger_sleigh_flyby(self) -> None:
+        if not self.show_sleigh:
+            self.show_sleigh = True
+            self.sleigh.set_enabled(True)
+        self.sleigh.trigger_flyby(float(self.width()))
+        self.update()
+
+    def set_show_corner_frost(self, enabled: bool) -> None:
+        self.show_corner_frost = bool(enabled)
+        self.corner_frost.set_enabled(self.show_corner_frost)
+        self.update()
+
+    def set_daylight_auto(self, enabled: bool) -> None:
+        self.daylight_auto = bool(enabled)
+        self.daylight.enabled = self.daylight_auto
+        self.update()
+
+    def is_snoozed(self) -> bool:
+        return self.snooze_until_ts > time.time()
+
+    def snooze_remaining_seconds(self) -> float:
+        return max(0.0, self.snooze_until_ts - time.time())
+
+    def start_snooze(self, seconds: float) -> None:
+        dur = max(5.0, float(seconds))
+        self.snooze_until_ts = time.time() + dur
+        self._snooze_opacity.set_target(0.0)
+        self._gift_menu.close_menu(animate=False)
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
+        if not self.click_through:
+            self.set_click_through(True, keep_zorder=True)
+        pw = self._pomodoro_widget
+        if pw is not None and self._cfg.show_pomodoro_widget and hasattr(pw, "fade_out_for_fullscreen"):
+            self._snooze_hid_pomodoro = True
+            pw.fade_out_for_fullscreen()  # type: ignore[attr-defined]
+        self.snooze_state_changed.emit(True)
+        self.update()
+
+    def cancel_snooze(self) -> None:
+        was_snoozed = self.snooze_until_ts > 0.0
+        self.snooze_until_ts = 0.0
+        self._snooze_opacity.set_target(1.0)
+        pw = self._pomodoro_widget
+        if pw is not None and self._snooze_hid_pomodoro:
+            self._snooze_hid_pomodoro = False
+            if (
+                not self._hidden_for_fullscreen
+                and self._cfg.show_pomodoro_widget
+                and hasattr(pw, "fade_in_from_fullscreen")
+            ):
+                pw.fade_in_from_fullscreen()  # type: ignore[attr-defined]
+        if was_snoozed:
+            self.snooze_state_changed.emit(False)
+        self.update()
+
+    def replay_gift_note(self, text: str) -> None:
+        if self.is_snoozed():
+            self.cancel_snooze()
+        anchor_x = self.interaction.tree.center_x
+        anchor_y = max(90.0, self._last_taskbar_y - 68.0)
+        self.interaction.gift_manager.flash_note_preview(text, anchor_x, anchor_y)
+        self.update()
+
     def set_power_mode(self, mode: str) -> None:
         if mode not in POWER_MODE_OPTIONS:
             raise ValueError(f"Unsupported power mode: {mode!r}")
@@ -474,6 +685,7 @@ class DesktopOverlay(QWidget):
         self._frame_timer.setInterval(33 if eff_eco else 16)
         self.snow_engine.set_power_save(eff_eco)
         self.snow_physics.set_window_icicles_enabled(self.show_window_icicles and not eff_eco)
+        self.corner_frost.set_power_save(eff_eco)
         if self._pomodoro_widget is not None and hasattr(self._pomodoro_widget, "set_power_save"):
             self._pomodoro_widget.set_power_save(eff_eco)  # type: ignore[attr-defined]
         self.update()
@@ -524,7 +736,11 @@ class DesktopOverlay(QWidget):
         self._fade_in_anim.setStartValue(float(self.windowOpacity()))
         self._fade_in_anim.setEndValue(1.0)
         self._fade_in_anim.start()
-        if self._pomodoro_widget is not None and hasattr(self._pomodoro_widget, "fade_in_from_fullscreen"):
+        if (
+            self._pomodoro_widget is not None
+            and not self.is_snoozed()
+            and hasattr(self._pomodoro_widget, "fade_in_from_fullscreen")
+        ):
             self._pomodoro_widget.fade_in_from_fullscreen()  # type: ignore[attr-defined]
 
     def _check_fullscreen_state(self) -> None:
@@ -629,6 +845,18 @@ class DesktopOverlay(QWidget):
                 self._fps = (len(self._frame_times) - 1) / span
 
         sim_dt = min(0.05, max(0.001, dt))
+        if self.snooze_until_ts > 0.0 and time.time() >= self.snooze_until_ts:
+            self.cancel_snooze()
+        self._snooze_opacity.step(sim_dt)
+        snoozed = self.is_snoozed()
+        self.soundscape.set_context(
+            focus_running=(self.interaction.pomodoro.state == "running"),
+            sound_enabled=self.sound_enabled,
+            fullscreen_hidden=self._hidden_for_fullscreen,
+            snoozed=snoozed,
+        )
+        self.soundscape.update(sim_dt)
+
         hwnd = int(self.winId())
         self.window_tracker.refresh_tracked_fast(excluded_hwnds={hwnd}, excluded_pid=os.getpid())
 
@@ -695,6 +923,7 @@ class DesktopOverlay(QWidget):
         self.snow_engine.update(sim_dt, hit_tester=self.snow_physics.try_catch_flake)
         self.snow_physics.update(sim_dt, wind_vx=self.snow_engine.current_wind)
         self.fairy_lights.update(sim_dt)
+        self.sleigh.update(sim_dt, float(self.width()), float(self.height()))
 
         pomo_busy = False
         pw = self._pomodoro_widget
@@ -709,7 +938,7 @@ class DesktopOverlay(QWidget):
             or self._gift_menu.isVisible()
             or pomo_busy
         )
-        if menu_open:
+        if menu_open or snoozed:
             self._prev_cursor_pos = None
             self._cursor_vx = 0.0
             self._cursor_vy = 0.0
@@ -746,6 +975,8 @@ class DesktopOverlay(QWidget):
             self._prev_cursor_pos = (lx, ly)
             self._cursor_vx = 0.0
             self._cursor_vy = 0.0
+
+        self.corner_frost.update(sim_dt, lx, ly, float(self.width()), float(self.height()))
 
         desired_ct, _hover, force_release = self.interaction.poll_cursor(lx, ly, lbutton_down, alt_down=alt_down)
         if force_release:
@@ -860,6 +1091,20 @@ class DesktopOverlay(QWidget):
             "show_tree": self.interaction.show_tree,
             "show_snowman": self.interaction.show_snowman,
             "show_window_icicles": self.show_window_icicles,
+            "show_sleigh": self.show_sleigh,
+            "sleigh_active": self.sleigh.active,
+            "show_corner_frost": self.show_corner_frost,
+            "frost_clusters": self.corner_frost.get_cluster_growths(),
+            "daylight_auto": self.daylight_auto,
+            "daylight_phase": self.daylight.evaluate()[3],
+            "snoozed": self.is_snoozed(),
+            "snooze_remaining_seconds": round(self.snooze_remaining_seconds(), 1),
+            "soundscape_envelope": round(self.soundscape.master_envelope, 3),
+            "hotkeys": {
+                "snowman": self._hotkey_bindings.get(HOTKEY_ID_SNOWMAN, ""),
+                "debug": self._hotkey_bindings.get(HOTKEY_ID_DEBUG, ""),
+                "pomodoro": self._hotkey_bindings.get(HOTKEY_ID_POMODORO, ""),
+            },
             "mouse_sweep_enabled": self.mouse_sweep_enabled,
             "window_snow_enabled": self.window_snow_enabled,
             "sound_enabled": self.sound_enabled,
@@ -898,16 +1143,31 @@ class DesktopOverlay(QWidget):
         }
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
+        snooze_alpha = clamp(self._snooze_opacity.value, 0.0, 1.0)
+        if snooze_alpha <= 0.005:
+            return
         painter = QPainter(self)
+        if snooze_alpha < 0.995:
+            painter.setOpacity(snooze_alpha)
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        self.snow_engine.paint(painter, dpr=dpr)
+        glow_mult, warm_mult, snow_alpha_mult, _day_phase = self.daylight.evaluate()
+
+        self.snow_engine.paint(painter, dpr=dpr, alpha_mult=snow_alpha_mult)
+        self.sleigh.paint(painter, float(self.width()), float(self.height()), glow_mult=glow_mult)
         self.snow_physics.paint(painter, dpr=dpr)
         if self.show_taskbar_snow:
             tree_cx = self.interaction.tree.center_x if self.interaction.show_tree else None
             self.taskbar_icicles.paint(painter, float(self.width()), self._last_taskbar_y, dpr=dpr, tree_center_x=tree_cx)
         if self.show_taskbar_lights:
-            self.fairy_lights.paint(painter, float(self.width()), self._last_taskbar_y, dpr=dpr)
-        self.interaction.paint(painter, dpr=dpr, show_taskbar_snow=self.show_taskbar_snow)
+            self.fairy_lights.paint(painter, float(self.width()), self._last_taskbar_y, dpr=dpr, glow_mult=glow_mult)
+        self.interaction.paint(
+            painter,
+            dpr=dpr,
+            show_taskbar_snow=self.show_taskbar_snow,
+            glow_mult=glow_mult,
+            warm_mult=warm_mult,
+        )
+        self.corner_frost.paint(painter, float(self.width()), float(self.height()))
 
         if self.debug_mode:
             self._paint_debug_overlay(painter, dpr)

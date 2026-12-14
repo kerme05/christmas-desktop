@@ -485,13 +485,16 @@ class SnowEngine:
 
         return affected
 
-    def paint(self, painter: QPainter, dpr: float = 1.0) -> None:
+    def paint(self, painter: QPainter, dpr: float = 1.0, alpha_mult: float = 1.0) -> None:
         """Render all snowfall layers using pre-cached high-DPI sprites."""
+        a_mult = max(0.0, min(1.0, float(alpha_mult)))
+        if a_mult <= 0.01:
+            return
         self.sprites.ensure_dpr(dpr)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         for p in self.particles:
-            painter.setOpacity(p.opacity)
+            painter.setOpacity(p.opacity * a_mult)
             if p.is_crystal:
                 pm, half = self.sprites.crystal_sprites[(p.layer, p.sprite_idx)]
                 painter.save()
